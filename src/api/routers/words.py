@@ -10,7 +10,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.db.repositories.category_repo_adapter import CategoryConfigRepositoryAdapter
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.schemas.common import CommonResponse
 from app.services.words_service import WordsService
 from app.utils import ExceptionUtils
@@ -23,8 +23,11 @@ router = APIRouter()
 
 
 class AddCustomWordGroupRequest(BaseModel):
-    tmdb_id: int
+    tmdb_id: int | None = None
     tmdb_type: str
+    provider: str | None = None
+    external_id: str | None = None
+    content_profile: str | None = None
 
 
 class AddOrEditCustomWordRequest(BaseModel):
@@ -90,7 +93,13 @@ def add_custom_word_group(
     svc: WordsService = Depends(get_words_service),
 ):
     try:
-        svc.add_word_group(tmdb_id=req.tmdb_id, tmdb_type=req.tmdb_type)
+        svc.add_word_group(
+            tmdb_id=req.tmdb_id,
+            tmdb_type=req.tmdb_type,
+            provider=req.provider,
+            external_id=req.external_id,
+            content_profile=req.content_profile,
+        )
         return success()
     except (ResourceAlreadyExistsError, ResourceNotFoundError, ValidationError) as e:
         return fail(msg=e.message)
@@ -291,8 +300,12 @@ def get_categories(
 ):
     adapter = CategoryConfigRepositoryAdapter()
     entities = adapter.get_all()
-    parsed = MediaType.from_string(req.type)
-    media_type_map = {MediaType.MOVIE: "movie", MediaType.TV: "tv", MediaType.ANIME: "anime"}
+    parsed = ProviderMediaType.from_value(req.type)
+    media_type_map = {
+        ProviderMediaType.MOVIE: "movie",
+        ProviderMediaType.SERIES: "tv",
+        ProviderMediaType.ANIME: "anime",
+    }
     target = media_type_map.get(parsed, "")
     categories = [e.name for e in entities if e.media_type == target]
     return success(

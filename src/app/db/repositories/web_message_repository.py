@@ -26,15 +26,19 @@ class WebMessageRepository(BaseRepository):
         image: str = "",
         url: str = "",
         items: list | None = None,
+        content_profile: str = "",
+        msg_type: str = "",
     ) -> int:
         with self.session() as db:
             row = AGENTWEBMESSAGE(
                 USER_ID=user_id,
                 KIND=kind,
+                MSG_TYPE=msg_type or "",
                 TITLE=title or "",
                 CONTENT=content or "",
                 IMAGE=image or "",
                 URL=url or "",
+                CONTENT_PROFILE=content_profile or "",
                 ITEMS=items,
             )
             db.add(row)
@@ -116,10 +120,12 @@ class WebMessageRepository(BaseRepository):
             "cursor": row.ID,
             "id": row.ID,
             "kind": row.KIND,
+            "msg_type": row.MSG_TYPE or "",
             "title": row.TITLE,
             "content": row.CONTENT,
             "image": row.IMAGE,
             "url": row.URL,
+            "content_profile": row.CONTENT_PROFILE or "",
             "items": row.ITEMS or [],
             "user_id": row.USER_ID,
             "read": bool(row.READ),

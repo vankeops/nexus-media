@@ -4,7 +4,7 @@
 纯逻辑、无状态，不依赖服务层。
 """
 
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 
 
 def _subscribe_id(subscribe, mtype, title: str, year, tmdbid):
@@ -19,7 +19,16 @@ def _subscribe_id(subscribe, mtype, title: str, year, tmdbid):
     return None
 
 
-def check_media_exists(media_server, subscribe, mtype, title, year, mediaid=None):
+def check_media_exists(
+    media_server,
+    subscribe,
+    mtype,
+    title,
+    year,
+    mediaid=None,
+    anchor_provider=None,
+    anchor_external_id=None,
+):
     """判断媒体是否存在并返回相关信息 (fav, rssid, extra)
 
     参数：
@@ -32,8 +41,15 @@ def check_media_exists(media_server, subscribe, mtype, title, year, mediaid=None
     """
     if not mtype or not title:
         return False, None, ""
-    subscribe_mtype = MediaType.MOVIE if str(mtype).lower() == "movie" else MediaType.TV
+    subscribe_mtype = ProviderMediaType.MOVIE if str(mtype).lower() == "movie" else ProviderMediaType.SERIES
     media_title = f"{title} ({year})" if (str(mtype).lower() != "movie" and year) else title
+    if anchor_provider and anchor_external_id and hasattr(subscribe, "get_subscribe_by_anchor"):
+        try:
+            by_anchor = subscribe.get_subscribe_by_anchor(anchor_provider, anchor_external_id, subscribe_mtype)
+        except Exception:  # noqa: BLE001
+            by_anchor = None
+        if by_anchor:
+            return "1", by_anchor.get("rssid"), ""
     subscribe_mediaid = mediaid
     if mediaid and (str(mediaid).startswith("DB:") or str(mediaid).startswith("BGM:")):
         subscribe_mediaid = None

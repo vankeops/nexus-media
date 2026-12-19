@@ -5,14 +5,17 @@
 
 import os
 import re
+import time
 
 import log
 from app.core.exceptions import DomainError, RepositoryError, ServiceError
 from app.core.settings import settings
 from app.domain.enums import SearchType, channel_key
 from app.domain.interfaces.chat import ChatPort
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType, media_type_registry
 from app.media import meta_info
+from app.media.metadata.gateway import MetadataContext, MetadataGateway
+from app.media.metadata.registry import registry as metadata_registry
 from app.media.service import MediaService
 from app.message import Message
 from app.message.formatter import dialect_for_channel, format_agent_message
@@ -21,15 +24,18 @@ from app.services.indexer_service import IndexerService
 from app.services.search_pagination import SearchPaginationManager
 from app.services.search_service import Searcher
 from app.services.subscribe_service import SubscribeService
+from app.services.subscription_intent import resolve_subscription
 from app.services.web.utils import search_media_infos
+from app.sites.download.torrent import Torrent
 from app.sites.engine import SiteEngine
 from app.sites.site_cache import SiteCache
-from app.sites.torrent import Torrent
 from app.utils import StringUtils
 
 
 class MessageSearchService:
     """消息中心搜索服务"""
+
+    _metadata_gateway: MetadataGateway | None = None
 
     def __init__(
         self,
@@ -42,6 +48,7 @@ class MessageSearchService:
         media_service: MediaService,
         agent_service: ChatPort,
         message: Message,
+        metadata_gateway: MetadataGateway | None = None,
     ):
         self._downloader = downloader
         self._searcher = searcher
@@ -52,7 +59,9 @@ class MessageSearchService:
         self._media_service = media_service
         self._chat_port = agent_service
         self._message = message
+        self._metadata_gateway = metadata_gateway
         self._pagination = SearchPaginationManager(message=message)
+        self._pending_subscriptions: dict[str, dict] = {}
 
     def handle(
         self,
@@ -75,7 +84,7 @@ class MessageSearchService:
 
         # 数字选择
         if input_str.isdigit() and int(input_str) < 10:
-            self._handle_selection(int(input_str), in_from, user_id, user_name, bound_user_id)
+            self._handle_selection(int(input_str), in_from, user_id, user_name, bound_user_id, user_permissions)
             return
 
         # 文本输入
@@ -101,8 +110,31 @@ class MessageSearchService:
         user_id: str,
         user_name: str | None = None,
         bound_user_id: int | None = None,
+        user_permissions: list[str] | None = None,
     ):
         """处理数字选择"""
+        pending = self._pending_subscriptions.get(user_id)
+        if pending:
+            if time.monotonic() - pending["created"] > 300:
+                self._pending_subscriptions.pop(user_id, None)
+            else:
+                hits = pending["hits"]
+                if choose < 1 or choose > len(hits):
+                    self._message.send_channel_msg(channel=in_from, title="输入有误！", user_id=user_id)
+                    return
+                hit = hits[choose - 1]
+                ref = hit.get("ref") or {}
+                self._pending_subscriptions.pop(user_id, None)
+                self._add_metadata_subscription(
+                    in_from,
+                    pending["provider"],
+                    str(ref.get("external_id") or ""),
+                    str(hit.get("title") or pending["query"]),
+                    user_id,
+                    bound_user_id=bound_user_id,
+                    permissions=pending.get("permissions") or user_permissions,
+                )
+                return
         # 优先从分页缓存选择
         if self._pagination.has_page(user_id):
             self._select_from_pagination(choose, in_from, user_id, user_name, bound_user_id=bound_user_id)
@@ -144,18 +176,30 @@ class MessageSearchService:
         title = item.TITLE or item.TORRENT_NAME or "未知标题"
         year = item.YEAR or ""
 
-        mtype = MediaType.from_string(item.TYPE)
+        mtype = ProviderMediaType.from_value(item.TYPE)
 
-        tmdb_info = None
-        if item.TMDBID:
-            tmdb_info = self._media_service.get_tmdb_info(mtype=mtype, tmdbid=item.TMDBID)
-        else:
-            tmdb_info = self._media_service.get_media_info(title=f"{title} {year or ''}".strip(), mtype=mtype)
-
+        if self._metadata_gateway is None:
+            self._message.send_channel_msg(channel=in_from, title="元数据网关不可用", user_id=user_id)
+            return
         media_info = meta_info(title=f"{title} {year}".strip(), mtype=mtype)
-        media_info.set_tmdb_info(tmdb_info)
+        anchor_provider = str(getattr(item, "ANCHOR_PROVIDER", "") or "")
+        anchor_external = str(getattr(item, "ANCHOR_EXTERNAL_ID", "") or "")
+        if anchor_provider and anchor_external:
+            media_info.anchor_provider = anchor_provider
+            media_info.anchor_external_id = anchor_external
+            media_info.identity_id = str(getattr(item, "IDENTITY_ID", "") or "")
+            media_info.content_profile = str(getattr(item, "CONTENT_PROFILE", "") or "")
+            media_info.set_provider_data(
+                self._metadata_gateway.details(anchor_provider, anchor_external, media_type=mtype)
+            )
+        elif item.TMDBID:
+            media_info.set_provider_data(self._metadata_gateway.details("tmdb", item.TMDBID, media_type=mtype))
+        else:
+            resolved = self._metadata_gateway.resolve_by_title(f"{title} {year or ''}".strip(), media_type=mtype)
+            if resolved is not None:
+                media_info = resolved
 
-        if not media_info or not media_info.tmdb_info:
+        if not media_info or not media_info.provider_data:
             self._message.send_channel_msg(channel=in_from, title=f"无法识别媒体信息: {title}", user_id=user_id)
             self._pagination.clear_media_cache(user_id)
             return
@@ -169,6 +213,163 @@ class MessageSearchService:
         self._downloader.download(media_info=media_info, in_from=in_from, user_name=user_name, user_id=bound_user_id)
         self._pagination.clear_media_cache(user_id)
 
+    _METADATA_ALIASES = {
+        "tmdb": "tmdb",
+        "豆瓣": "douban",
+        "douban": "douban",
+        "bangumi": "bangumi",
+        "bgm": "bangumi",
+        "番组": "bangumi",
+    }
+
+    def _parse_metadata_subscription(self, text: str):
+        """解析订阅语法：订阅 <provider> <标题> 或 <provider>:<id> [名称]。"""
+        match = re.match(r"^(?:订阅|/rss)[:：\s]+([^\s:：]+)(?:\s*[:：]\s*(\S+)(?:\s+(.+))?|\s+(.+))?$", text)
+        if not match:
+            return None
+        raw_provider = match.group(1).strip()
+        provider = self._METADATA_ALIASES.get(raw_provider.lower()) or self._METADATA_ALIASES.get(raw_provider)
+        if not provider and metadata_registry.get_provider(raw_provider):
+            provider = raw_provider
+        if not provider:
+            return None
+        external_id = (match.group(2) or "").strip()
+        if external_id:
+            name = (match.group(3) or external_id).strip()
+            return provider, external_id, name, True
+        title = (match.group(4) or "").strip()
+        if not title:
+            return None
+        return provider, title, title, False
+
+    def _subscribe_by_text(
+        self,
+        in_from: SearchType,
+        provider: str,
+        value: str,
+        name: str,
+        is_id: bool,
+        user_id: str,
+        bound_user_id=None,
+        permissions=None,
+    ) -> None:
+        profile = self._profile_for_provider(provider)
+        if profile != "default" and "metadata:private:view" not in set(permissions or []):
+            self._message.send_channel_msg(
+                channel=in_from, title="当前用户无 metadata:private:view 权限", user_id=user_id
+            )
+            return
+        external_id = value
+        title = name
+        media_type = media_type_registry.resolve_for(None, profile).content_type
+        if not is_id and profile == "default":
+            if self._metadata_gateway is None:
+                self._message.send_channel_msg(channel=in_from, title="元数据服务未启用", user_id=user_id)
+                return
+            content_profile = profile
+            context = MetadataContext(
+                permissions=frozenset(permissions or ()),
+                content_profile=content_profile,
+                purpose="message",
+                allow_private=False,
+            )
+            try:
+                hits = self._metadata_gateway.search(
+                    query=value,
+                    context=context,
+                    provider=provider,
+                    media_type=media_type,
+                    content_profile=content_profile,
+                    limit=5,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._message.send_channel_msg(channel=in_from, title=f"元数据搜索失败: {exc}", user_id=user_id)
+                return
+            if not hits:
+                self._message.send_channel_msg(
+                    channel=in_from, title=f"{value} 未找到 {provider} 元数据", user_id=user_id
+                )
+                return
+            if len(hits) > 1:
+                self._pending_subscriptions[user_id] = {
+                    "created": time.monotonic(),
+                    "provider": provider,
+                    "query": value,
+                    "hits": hits,
+                    "permissions": set(permissions or []),
+                }
+                lines = []
+                for index, item in enumerate(hits[:8], start=1):
+                    year = f" ({item.get('year')})" if item.get("year") else ""
+                    lines.append(f"{index}. {item.get('title') or item.get('name') or ''}{year}")
+                self._message.send_channel_msg(
+                    channel=in_from,
+                    title="请选择订阅结果",
+                    text="\n".join(lines) + "\n\n回复序号继续",
+                    user_id=user_id,
+                )
+                return
+            ref = hits[0].get("ref") or {}
+            external_id = str(ref.get("external_id") or "").strip()
+            title = str(hits[0].get("title") or name)
+            if not external_id:
+                self._message.send_channel_msg(channel=in_from, title="元数据结果缺少外部 ID", user_id=user_id)
+                return
+        self._add_metadata_subscription(
+            in_from,
+            provider,
+            external_id,
+            title,
+            user_id,
+            bound_user_id=bound_user_id,
+            permissions=permissions,
+        )
+
+    @staticmethod
+    def _profile_for_provider(provider: str) -> str:
+        item = metadata_registry.get_provider(provider) if provider else None
+        descriptor = getattr(item, "descriptor", None)
+        profiles = {
+            str(value)
+            for value in getattr(descriptor, "content_profiles", frozenset())
+            if str(value) and str(value) != "default"
+        }
+        return sorted(profiles)[0] if profiles else "default"
+
+    def _add_metadata_subscription(
+        self,
+        in_from: SearchType,
+        provider: str,
+        external_id: str,
+        name: str,
+        user_id: str,
+        bound_user_id=None,
+        permissions=None,
+    ):
+        intent = resolve_subscription(provider, external_id, name)
+        if intent is None:
+            self._message.send_channel_msg(channel=in_from, title=f"未注册的元数据来源: {provider}", user_id=user_id)
+            return
+        code, msg, _ = self._subscribe_service.add_rss_subscribe(
+            mtype=intent.media_type,
+            name=intent.name,
+            year=None,
+            channel="auto",
+            season=None,
+            state="R",
+            in_from=in_from,
+            user_id=int(bound_user_id) if bound_user_id and str(bound_user_id).isdigit() else None,
+            metadata_ref=intent.metadata_ref,
+            metadata_policy=intent.metadata_policy,
+            content_profile=intent.content_profile,
+            keyword=intent.keyword,
+            mediaid=intent.mediaid,
+            allow_private=intent.allow_private,
+            permissions=set(permissions or []),
+        )
+        if code != 0:
+            self._message.send_channel_msg(channel=in_from, title=msg or "订阅失败", user_id=user_id)
+
     def _handle_text(
         self,
         input_str: str,
@@ -179,13 +380,27 @@ class MessageSearchService:
         bound_user_id: int | None = None,
     ):
         """处理文本输入"""
+        metadata_subscribe = self._parse_metadata_subscription(input_str)
+        if metadata_subscribe is not None:
+            provider, value, name, is_id = metadata_subscribe
+            self._subscribe_by_text(
+                in_from,
+                provider,
+                value,
+                name,
+                is_id,
+                user_id,
+                bound_user_id=bound_user_id,
+                permissions=user_permissions,
+            )
+            return
         # 判断意图
         intent = self._parse_intent(input_str)
 
         if intent == "DOWNLOAD":
             self._download_from_url(input_str, in_from, user_id, user_name)
         elif intent == "ASK":
-            self._chat(input_str, in_from, user_id, user_permissions)
+            self._chat(input_str, in_from, user_id, user_permissions, bound_user_id=bound_user_id)
         elif intent == "SUBSCRIBE":
             content = re.sub(r"订阅[:：\s]*", "", input_str)
             if not content.strip():
@@ -232,7 +447,10 @@ class MessageSearchService:
             return
 
         filename = os.path.basename(filepath)
-        meta_info = self._media_service.get_media_info(title=filename)
+        if self._metadata_gateway is None:
+            self._message.send_channel_msg(channel=in_from, title="元数据网关不可用", user_id=user_id)
+            return
+        meta_info = self._metadata_gateway.resolve_by_title(filename)
         if not meta_info:
             self._message.send_channel_msg(channel=in_from, title="无法识别种子文件名！", user_id=user_id)
             return
@@ -240,17 +458,24 @@ class MessageSearchService:
         meta_info.set_torrent_info(enclosure=url)
         self._downloader.download(media_info=meta_info, torrent_file=filepath, in_from=in_from, user_name=user_name)
 
-    def _chat(self, question: str, in_from: SearchType, user_id: str, user_permissions: list[str] | None = None):
+    def _chat(
+        self,
+        question: str,
+        in_from: SearchType,
+        user_id: str,
+        user_permissions: list[str] | None = None,
+        bound_user_id: int | None = None,
+    ):
         """AI 对话（支持工具调用）"""
         try:
             answer = self._chat_port.chat_with_tools(
                 question=question,
                 session_id=str(user_id),
                 channel=channel_key(in_from),
-                user_id=str(user_id),
+                user_id=str(bound_user_id or user_id),
                 user_permissions=user_permissions,
             )
-        except (ServiceError, RepositoryError, DomainError):
+        except ServiceError, RepositoryError, DomainError:
             raise
         except Exception as e:
             log.error(f"[AgentChat]对话异常: {e}")
@@ -318,14 +543,17 @@ class MessageSearchService:
         if len(media_list) == 1:
             media_info = media_list[0]
             if mtype == "SUBSCRIBE":
-                self._add_rss(in_from, media_info, user_id=user_id, user_name=user_name)
+                self._add_rss(in_from, media_info, user_id=user_id, user_name=user_name, bound_user_id=bound_user_id)
             else:
                 if media_info.douban_id:
                     title = media_info.get_title_string()
-                    media_info = self._media_service.get_media_info(
-                        title=f"{media_info.title} {media_info.year}", mtype=media_info.type, strict=True
+                    if self._metadata_gateway is None:
+                        self._message.send_channel_msg(channel=in_from, title="元数据网关不可用", user_id=user_id)
+                        return
+                    media_info = self._metadata_gateway.resolve_by_title(
+                        f"{media_info.title} {media_info.year}", media_type=media_info.type, strict=True
                     )
-                    if not media_info or not media_info.tmdb_info:
+                    if not media_info or not media_info.provider_data:
                         self._message.send_channel_msg(
                             channel=in_from, title=f"{title} 从TMDB查询不到媒体信息！", user_id=user_id
                         )
@@ -407,7 +635,8 @@ class MessageSearchService:
 
     def _add_rss(self, in_from, media_info, user_id=None, state="D", user_name=None, bound_user_id=None):
         """添加订阅（bound_user_id 为数据归属用户）"""
-        mediaid = f"DB:{media_info.douban_id}" if media_info.douban_id else media_info.tmdb_id
+        ref = media_info.get_media_ref()
+        mediaid = f"{ref.provider}:{ref.external_id}" if ref else None
         code, msg, media_info = self._subscribe_service.add_rss_subscribe(
             mtype=media_info.type,
             name=media_info.title,
@@ -415,6 +644,8 @@ class MessageSearchService:
             channel="auto",
             season=media_info.begin_season,
             mediaid=mediaid,
+            metadata_ref=mediaid,
+            content_profile=media_info.content_profile,
             state=state,
             rss_sites=media_info.rss_sites,
             search_sites=media_info.search_sites,

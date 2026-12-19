@@ -3,7 +3,7 @@ from urllib.parse import quote
 
 import log
 from app.core.exceptions import InfrastructureError, MediaServerError
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.infrastructure.http.client import HttpClient
 from app.mediaserver.client._base import _IMediaClient
 from app.mediaserver.schema import ConfigField, MediaServerConfigSchema
@@ -126,8 +126,9 @@ class Jellyfin(_IMediaClient):
 
     def get_status(self):
         """
-        测试连通性
+        测试连通性；若配置了 user_id，先校验其为真实用户 Id（常见误填登录用户名会导致服务器 500）
         """
+        self.validate_user_id(self._client_config.get("user_id"), self.get_users(), self.client_name)
         return bool(self.get_medias_count())
 
     def __get_jellyfin_librarys(self):
@@ -172,9 +173,9 @@ class Jellyfin(_IMediaClient):
             log.error(f"[{self.client_name}]连接Users出错：" + str(e))
             return 0
 
-    def get_user(self, user_name=None):
+    def get_users(self):
         """
-        获得管理员用户
+        获取用户列表（用于校验配置的 user_id）
         """
         if not self._host or not self._apikey:
             return None
@@ -182,23 +183,31 @@ class Jellyfin(_IMediaClient):
         try:
             res = HttpClient().get(req_url, headers=self._auth_headers())
             if res:
-                users = res.json()
-                # 先查询是否有与当前用户名称匹配的
-                if user_name:
-                    for user in users:
-                        if user.get("Name") == user_name:
-                            return user.get("Id")
-                # 查询管理员
-                for user in users:
-                    if user.get("Policy", {}).get("IsAdministrator"):
-                        return user.get("Id")
-            else:
-                log.error(f"[{self.client_name}]Users 未获取到返回数据")
+                return res.json()
+            log.error(f"[{self.client_name}]Users 未获取到返回数据")
         except (InfrastructureError, MediaServerError):
             raise
         except Exception as e:  # noqa: BLE001
             ExceptionUtils.exception_traceback(e)
             log.error(f"[{self.client_name}]连接Users出错：" + str(e))
+        return None
+
+    def get_user(self, user_name=None):
+        """
+        获得管理员用户
+        """
+        users = self.get_users()
+        if not users:
+            return None
+        # 先查询是否有与当前用户名称匹配的
+        if user_name:
+            for user in users:
+                if user.get("Name") == user_name:
+                    return user.get("Id")
+        # 查询管理员
+        for user in users:
+            if user.get("Policy", {}).get("IsAdministrator"):
+                return user.get("Id")
         return None
 
     def get_server_id(self):
@@ -227,7 +236,10 @@ class Jellyfin(_IMediaClient):
         """
         if not self._host or not self._apikey:
             return []
-        req_url = f"{self._host}System/ActivityLog/Entries?api_key={self._apikey}&Limit={num}"
+        req_url = (
+            f"{self._host}System/ActivityLog/Entries?api_key={self._apikey}"
+            f"&Limit={num}&SortBy=DateCreated&SortOrder=Descending"
+        )
         ret_array = []
         try:
             res = HttpClient().get(req_url, headers=self._auth_headers())
@@ -235,17 +247,27 @@ class Jellyfin(_IMediaClient):
                 ret_json = res.json()
                 items = ret_json.get("Items")
                 for item in items:
-                    if item.get("Type") == "SessionStarted":
+                    item_type = str(item.get("Type") or "")
+                    if item_type in ("SessionStarted", "user.authenticated"):
                         event_type = "LG"
                         event_date = re.sub(r"\dZ", "Z", item.get("Date"))
-                        event_str = "{}, {}".format(item.get("Name"), item.get("ShortOverview"))
+                        event_str = ", ".join(
+                            str(part) for part in (item.get("Name"), item.get("ShortOverview")) if part
+                        )
                         activity = {
                             "type": event_type,
                             "event": event_str,
                             "date": SystemUtils.get_local_time(event_date),
                         }
                         ret_array.append(activity)
-                    if item.get("Type") in ["VideoPlayback", "VideoPlaybackStopped"]:
+                    if item_type in (
+                        "VideoPlayback",
+                        "VideoPlaybackStopped",
+                        "PlaybackStart",
+                        "PlaybackStop",
+                        "playback.start",
+                        "playback.stop",
+                    ):
                         event_type = "PL"
                         event_date = re.sub(r"\dZ", "Z", item.get("Date"))
                         activity = {
@@ -263,7 +285,7 @@ class Jellyfin(_IMediaClient):
             ExceptionUtils.exception_traceback(e)
             log.error(f"[{self.client_name}]连接System/ActivityLog/Entries出错：" + str(e))
             return []
-        return ret_array
+        return sorted(ret_array, key=lambda item: str(item.get("date") or ""), reverse=True)
 
     def get_medias_count(self):
         """
@@ -335,9 +357,12 @@ class Jellyfin(_IMediaClient):
                 if res_items:
                     ret_movies = []
                     for res_item in res_items:
-                        if res_item.get("Name") == title and (
-                            not year or str(res_item.get("ProductionYear")) == str(year)
-                        ):
+                        item_name = str(res_item.get("Name") or "")
+                        item_path = str(res_item.get("Path") or "")
+                        title_match = item_name == title or (
+                            bool(title) and str(title).casefold() in item_path.casefold()
+                        )
+                        if title_match and (not year or str(res_item.get("ProductionYear")) == str(year)):
                             ret_movies.append(
                                 {
                                     "title": res_item.get("Name"),
@@ -517,6 +542,21 @@ class Jellyfin(_IMediaClient):
                 return self.get_nt_image_url(url=image_url, remote=True)
             return image_url
 
+    def refresh_library(self, item_id):
+        """按媒体库 Item ID 刷新。"""
+        if not self._host or not self._apikey:
+            return False
+        req_url = f"{self._host}Items/{item_id}/Refresh?Recursive=true&api_key={self._apikey}"
+        try:
+            res = HttpClient().post(req_url, headers=self._auth_headers())
+            return bool(res)
+        except (InfrastructureError, MediaServerError):
+            raise
+        except Exception as e:  # noqa: BLE001
+            ExceptionUtils.exception_traceback(e)
+            log.error(f"[{self.client_name}]连接Items/Refresh出错：" + str(e))
+            return False
+
     def refresh_root_library(self):
         """
         通知Jellyfin刷新整个媒体库
@@ -538,16 +578,14 @@ class Jellyfin(_IMediaClient):
             return False
 
     def refresh_library_by_items(self, items):
-        """
-        按类型、名称、年份来刷新媒体库，Jellyfin没有刷单个项目的API，这里直接刷新整个库
-        :param items: 已识别的需要刷新媒体库的媒体信息列表
-        """
-        # 没找到单项目刷新的对应的API，先按全库刷新
+        """优先按媒体库 ID 刷新，未指定时刷新整个库。"""
         if not items:
             return False
-        if not self._host or not self._apikey:
-            return False
-        return self.refresh_root_library()
+        for library_id in {str(item["library_id"]) for item in items if item.get("library_id")}:
+            self.refresh_library(library_id)
+        if any(not item.get("library_id") for item in items):
+            self.refresh_root_library()
+        return True
 
     def get_libraries(self):
         """
@@ -559,15 +597,15 @@ class Jellyfin(_IMediaClient):
         for library in self.__get_jellyfin_librarys() or []:
             match library.get("CollectionType"):
                 case "movies":
-                    library_type = MediaType.MOVIE.value
+                    library_type = ProviderMediaType.MOVIE.value
                 case "tvshows":
-                    library_type = MediaType.TV.value
+                    library_type = ProviderMediaType.SERIES.value
                 case _:
                     continue
             image = self.get_local_image_by_id(library.get("Id"), remote=False, inner=True)
             link = (
                 f"{self._play_host or self._host}web/index.html#!/movies.html?topParentId={library.get('Id')}"
-                if library_type == MediaType.MOVIE.value
+                if library_type == ProviderMediaType.MOVIE.value
                 else f"{self._play_host or self._host}web/index.html#!/tv.html?topParentId={library.get('Id')}"
             )
             libraries.append(
@@ -752,7 +790,9 @@ class Jellyfin(_IMediaClient):
                 for item in result:
                     if item.get("Type") not in ["Movie", "Episode"]:
                         continue
-                    item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
+                    item_type = (
+                        ProviderMediaType.MOVIE.value if item.get("Type") == "Movie" else ProviderMediaType.SERIES.value
+                    )
                     link = self.get_play_url(item.get("Id"))
                     if item.get("ImageTags"):
                         image = self.__get_thumb_url(
@@ -763,7 +803,7 @@ class Jellyfin(_IMediaClient):
                         )
                     else:
                         image = self.get_local_image_by_id(item.get("Id"), remote=False, inner=True)
-                    if item_type == MediaType.MOVIE.value:
+                    if item_type == ProviderMediaType.MOVIE.value:
                         title = item.get("Name")
                     else:
                         if item.get("ParentIndexNumber") == 1:
@@ -808,7 +848,9 @@ class Jellyfin(_IMediaClient):
                 for item in result:
                     if item.get("Type") not in ["Movie", "Series"]:
                         continue
-                    item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
+                    item_type = (
+                        ProviderMediaType.MOVIE.value if item.get("Type") == "Movie" else ProviderMediaType.SERIES.value
+                    )
                     link = self.get_play_url(item.get("Id"))
                     image = self.get_local_image_by_id(item_id=item.get("Id"), remote=False, inner=True)
                     ret_latest.append(

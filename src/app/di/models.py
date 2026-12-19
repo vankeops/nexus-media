@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from app.db.repositories.indexer_site_config_repo_adapter import IndexerSiteConfigRepositoryAdapter
     from app.events.bus import EventBus
-    from app.infrastructure.queue.base import MessageQueue
+    from app.infrastructure.message_queue.base import MessageQueue
     from app.infrastructure.thread import ThreadExecutor
     from app.media.identity.builder import IdentityIndexBuilder
     from app.media.identity.graph import EditionGraph
@@ -49,6 +49,7 @@ class InfrastructureObjects:
 
     event_bus: EventBus
     thread_executor: ThreadExecutor
+    transfer_sync_executor: ThreadExecutor
     scheduler_core: SchedulerCore
     message: Message
     message_queue: MessageQueue
@@ -116,19 +117,27 @@ class ServiceObjects:
     search_orchestrator: Any
     backup_restore_service: Any
     user_manage_service: Any
-    tmdb_blacklist_service: Any
+    metadata_blacklist_service: Any
     download_service: Any
     plugin_framework_service: Any
     plugin_market_service: Any
     storage_backend_service: Any
     search_result_service: Any
     transfer_history_service: Any
+    library_rename_service: Any
     subscribe_calendar_service: Any
     subscribe_history_service: Any
     words_service: Any
     user_rss_service: Any
     site_grant_service: Any = None
+    custom_rss_service: Any = None
     channel_binding_service: Any = None
+    metadata_service: Any = None
+    metadata_admin_service: Any = None
+    metadata_gateway: Any = None
+    discovery_service: Any = None
+    scrape_queue_service: Any = None
+    transfer_queue_service: Any = None
 
 
 @dataclass(frozen=True)

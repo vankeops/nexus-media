@@ -154,6 +154,18 @@ class _RepoWithEnclosure:
             for i in self._ids
         ]
 
+    def insert_brush_event(self, **kwargs):
+        pass
+
+    def update_brushtask_torrent_state(self, rows):
+        pass
+
+    def add_brushtask_upload_count(self, *args, **kwargs):
+        pass
+
+    def delete_brushtask_torrent(self, taskid, rid):
+        pass
+
 
 def test_remove_rule_without_attr_does_not_fetch_torrent_attr():
     """空删种规则/纯下载器指标规则：不应为每颗种子抓取详情页（避免消耗站点限流）"""
@@ -244,9 +256,44 @@ def test_torrent_not_deleted_when_attr_unknown():
     assert lc._downloader.deleted == []
 
 
+def test_expired_free_completed_not_deleted_without_other_rules():
+    torrent = _seeding_torrent()
+    helper = _UrlTrackingHelper(attr={"free": False})
+    lc = _lc_with_helper(helper, torrent)
+    lc.remove_task_torrents(1, _task({"freestatus": "Y", "mode": "or"}))
+    assert lc._downloader.deleted == []
+
+
+def test_expired_free_completed_deleted_when_ratio_rule_matches():
+    torrent = _seeding_torrent()
+    torrent.ratio = 2.5
+    helper = _UrlTrackingHelper(attr={"free": False})
+    lc = _lc_with_helper(helper, torrent)
+    lc.remove_task_torrents(1, _task({"freestatus": "Y", "ratio": "lt#5", "mode": "or"}))
+    assert lc._downloader.deleted == ["A"]
+
+
+def test_expired_free_incomplete_not_deleted_by_free_rule():
+    torrent = _seeding_torrent()
+    torrent.progress = 0.5
+    torrent.status = TorrentStatus.Downloading
+    helper = _UrlTrackingHelper(attr={"free": False})
+    lc = _lc_with_helper(helper, torrent)
+    lc.remove_task_torrents(1, _task({"freestatus": "Y", "mode": "or"}))
+    assert lc._downloader.deleted == []
+
+
 def test_remove_rule_pubdate_alone_triggers_attr_fetch():
     """只配 pubdate 的删种规则也要抓详情页属性（页面发布时间为准）"""
     from app.services.brush.torrent_lifecycle import BrushTorrentLifecycle
 
     assert BrushTorrentLifecycle._remove_rule_needs_torrent_attr({"pubdate": "0-24"}) is True
     assert BrushTorrentLifecycle._remove_rule_needs_torrent_attr({"pubdate": "#"}) is False
+
+
+def test_stopped_task_still_runs_remove_rules():
+    lc = _lifecycle([_pending_torrent(9 * HOUR)])
+    task = _task({"pending_time": "gt#3", "mode": "or"})
+    task["state"] = BrushTaskState.STOPPED.value
+    lc.remove_task_torrents(1, task)
+    assert lc._downloader.deleted == ["A"]

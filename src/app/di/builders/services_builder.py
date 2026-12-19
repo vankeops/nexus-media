@@ -1,7 +1,7 @@
 """业务 Service Builder — 创建 Layer 4 对象。"""
 
 from app import utils as string_utils_module
-from app.core.system_config import SystemConfig
+from app.core.settings import settings
 from app.db.repositories.brush_repo_adapter import BrushRuleRepositoryAdapter, BrushTaskRepositoryAdapter
 from app.db.repositories.channel_binding_repository import ChannelBindingRepository
 from app.db.repositories.config_repo_adapter import (
@@ -18,6 +18,9 @@ from app.db.repositories.download_repo_adapter import (
     DownloadSettingRepositoryAdapter,
     IndexerStatisticsRepositoryAdapter,
 )
+from app.db.repositories.library_rename_repo_adapter import LibraryRenameRepositoryAdapter
+from app.db.repositories.media_identity_repository import MediaIdentityRepository
+from app.db.repositories.media_library_route_repo_adapter import MediaLibraryRouteRepositoryAdapter
 from app.db.repositories.plugin_framework_repository import PluginFrameworkRepository
 from app.db.repositories.plugin_market_repository import PluginMarketRepository
 from app.db.repositories.rbac_repo_adapter import RBACMenuRepositoryAdapter, RBACRoleRepositoryAdapter
@@ -26,25 +29,22 @@ from app.db.repositories.site_grant_repository import SiteGrantRepository
 from app.db.repositories.site_repo_adapter import SiteRepositoryAdapter
 from app.db.repositories.site_repository import SiteRepository
 from app.db.repositories.storage_backend_repo_adapter import StorageBackendRepositoryAdapter
-from app.db.repositories.subscribe_repo_adapter import (
-    SubscribeHistoryRepositoryAdapter,
-    SubscribeMovieRepositoryAdapter,
-    SubscribeTvEpisodeRepositoryAdapter,
-    SubscribeTvRepositoryAdapter,
-)
+from app.db.repositories.subscribe_repository import SubscribeRepository
 from app.db.repositories.sync_repo_adapter import SyncPathRepositoryAdapter
 from app.db.repositories.transfer_repo_adapter import TransferBlacklistRepositoryAdapter
 from app.db.repositories.word_repo_adapter import CustomWordGroupRepositoryAdapter, CustomWordRepositoryAdapter
 from app.di.models import BusinessFacades, InfrastructureObjects, ServiceObjects
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.downloader.client_factory import DownloadClientFactory
 from app.indexer.core.pipeline import SearchPipeline
 from app.indexer.indexer import Indexer
 from app.infrastructure.image_proxy import ImageProxy
 from app.infrastructure.progress.tracker import ProgressTracker
+from app.infrastructure.system_config import SystemConfig
 from app.media import MediaCache
 from app.media.external.bangumi import Bangumi
 from app.media.external.douban import DouBan
+from app.media.metadata.gateway import MetadataGateway
 from app.media.parser._release_groups import ReleaseGroupsMatcher
 from app.media.scraper import Scraper
 from app.services.brush.scheduler import BrushTaskScheduler
@@ -52,20 +52,27 @@ from app.services.brush.task_service import BrushTaskService
 from app.services.brush_service import BrushService
 from app.services.channel_binding_service import ChannelBindingService
 from app.services.config_service import ConfigService
+from app.services.discovery_service import DiscoveryService
 from app.services.download_core import DownloadCore
 from app.services.download_service import DownloadService
 from app.services.downloader_core import DownloaderCore
 from app.services.file_index_service import FileIndexService
 from app.services.filter_service import FilterService
 from app.services.indexer_service import IndexerService
+from app.services.library_presence_service import LibraryPresenceService
+from app.services.lifecycle_service import LifecycleProjector
 from app.services.media_config_service import MediaConfigService
 from app.services.media_file_service import MediaFileService
 from app.services.media_info_service import MediaInfoService
 from app.services.media_library_service import MediaLibraryService
 from app.services.media_recommendation_service import MediaRecommendationService
+from app.services.metadata_admin_service import MetadataAdminService
+from app.services.metadata_blacklist_service import MetadataBlacklistService
+from app.services.metadata_service import MetadataService
 from app.services.plugin_framework_service import PluginFrameworkService
 from app.services.plugin_market_service import PluginMarketService
 from app.services.rbac.service import RBACService
+from app.services.rss_automation.custom_source_service import CustomRssSourceService
 from app.services.rss_automation.task_service import RssTaskService
 from app.services.rss_automation.userrss_service import UserRssService
 from app.services.rss_processor import RssHelper
@@ -78,9 +85,16 @@ from app.services.search_service import Searcher
 from app.services.search_web_entry import make_web_search_fn
 from app.services.site_grant_service import SiteGrantService
 from app.services.site_service import SiteService
+from app.services.site_sync_service import SiteSyncService
 from app.services.storage_backend_service import StorageBackendService
 from app.services.subscribe.management.calendar_service import SubscribeCalendarService
 from app.services.subscribe.management.history_service import SubscribeHistoryService
+from app.services.subscribe_repo_adapter import (
+    SubscribeHistoryRepositoryAdapter,
+    SubscribeMovieRepositoryAdapter,
+    SubscribeTvEpisodeRepositoryAdapter,
+    SubscribeTvRepositoryAdapter,
+)
 from app.services.subscribe_service import SubscribeService
 from app.services.sync_engine import SyncEngine
 from app.services.sync_service import SyncService
@@ -94,24 +108,25 @@ from app.services.system.info import (
     WebSearchService,
 )
 from app.services.system.message import MessageClientService, MessageSenderService
-from app.services.tmdb_blacklist_service import TmdbBlacklistService
 from app.services.torrentremover_core import TorrentRemoverRepository, TorrentRemoverService
 from app.services.transfer.cleanup_service import TransferCleanupService
 from app.services.transfer.existence_checker import MediaExistenceChecker
 from app.services.transfer.filetransfer_service import FileTransferService
 from app.services.transfer.handlers import register_download_completed_handler
 from app.services.transfer.history_manager import TransferHistoryManager
+from app.services.transfer.library_rename_service import LibraryRenameService
 from app.services.transfer.path_resolver import TransferPathResolver
 from app.services.transfer_coordinator import TransferCoordinator
 from app.services.transfer_engine import TransferEngine
 from app.services.transfer_history_service import TransferHistoryService
 from app.services.transfer_pipeline import TransferPipeline
+from app.services.transfer_queue_service import TransferQueueService
 from app.services.words_service import WordsService
 from app.sites import SiteConf, SiteSubtitle
-from app.sites.site_cookie import SiteCookie
-from app.sites.site_favicon_service import SiteFaviconService
-from app.sites.site_resolver import SiteResolver
-from app.sites.site_userinfo import SiteUserInfo
+from app.sites.connectivity.site_cookie import SiteCookie
+from app.sites.connectivity.site_favicon_service import SiteFaviconService
+from app.sites.connectivity.site_resolver import SiteResolver
+from app.sites.userinfo.site_userinfo import SiteUserInfo
 
 
 def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> ServiceObjects:
@@ -147,8 +162,30 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         event_bus=event_bus,
     )
 
-    shared_scraper = Scraper(media_service=media_service)
-    scrape_queue_service = ScrapeQueueService(scraper=shared_scraper)
+    metadata_service = MetadataService(identity_repo=MediaIdentityRepository(), media_service=media_service)
+    metadata_gateway = MetadataGateway(metadata_service, media_service=media_service)
+    media_service.set_metadata_gateway(metadata_gateway)
+    metadata_admin_service = MetadataAdminService(metadata_service)
+    discovery_service = DiscoveryService(
+        media_service=media_service,
+        media_server=media_server,
+        library_presence_service=LibraryPresenceService(
+            media_server=media_server,
+            warm_in_background=False,
+        ),
+    )
+    shared_scraper = Scraper(
+        media_service=media_service,
+        metadata_gateway=metadata_gateway,
+    )
+    lifecycle_projector = LifecycleProjector()
+    scrape_queue_service = ScrapeQueueService(
+        scraper=shared_scraper,
+        max_workers=settings.queue.scrape_workers,
+        message=message,
+        event_bus=event_bus,
+        lifecycle=lifecycle_projector,
+    )
 
     filetransfer_service = FileTransferService(
         media_service=media_service,
@@ -163,6 +200,7 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         path_resolver=path_resolver,
         existence_checker=existence_checker,
         cleanup_service=cleanup_service,
+        metadata_gateway=metadata_gateway,
     )
 
     transfer_pipeline = TransferPipeline(
@@ -171,14 +209,29 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         blacklist_repo=TransferBlacklistRepositoryAdapter(),
         backend_repo=StorageBackendRepositoryAdapter(),
     )
+    shared_client_factory = DownloadClientFactory()
+    transfer_queue_service = TransferQueueService(
+        pipeline=transfer_pipeline,
+        client_factory=shared_client_factory,
+        max_workers=settings.queue.transfer_workers,
+        lifecycle=lifecycle_projector,
+    )
+    sync_queue_service = TransferQueueService(
+        pipeline=transfer_pipeline,
+        client_factory=shared_client_factory,
+        max_workers=settings.queue.sync_workers,
+        queue_name="sync",
+        lifecycle=lifecycle_projector,
+    )
     register_download_completed_handler(
         event_bus=event_bus,
         transfer_pipeline=transfer_pipeline,
         download_history_repo=DownloadHistoryRepositoryAdapter(),
         media_cache=MediaCache(),
+        sync_path_repo=SyncPathRepositoryAdapter(),
+        transfer_queue_service=transfer_queue_service,
+        metadata_gateway=metadata_gateway,
     )
-
-    shared_client_factory = DownloadClientFactory()
 
     download_core = DownloadCore(
         client_factory=shared_client_factory,
@@ -203,6 +256,8 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         transfer_pipeline=transfer_pipeline,
         download_core=download_core,
         download_monitor=facades.download_monitor,
+        download_history_repo=DownloadHistoryRepositoryAdapter(),
+        transfer_queue_service=transfer_queue_service,
     )
 
     filter_service = FilterService(
@@ -212,6 +267,8 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
     )
 
     search_pipeline = SearchPipeline(media_service=media_service)
+    # 过滤规则变更时清理搜索流水线的规则缓存，避免改库后必须重启才生效
+    filter_service.add_change_listener(search_pipeline.result_filter.clear_cache)
 
     indexer = Indexer(
         search_pipeline=search_pipeline,
@@ -240,13 +297,13 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         media_service=media_service,
         downloader=downloader_core,
         sites=site_cache,
-        douban=DouBan(),
         indexer_service=indexer_service,
         filter_service=filter_service,
         event_bus=event_bus,
         system_config=SystemConfig(),
         download_repo=DownloadHistoryRepositoryAdapter(),
         transfer_history_manager=history_manager,
+        metadata_gateway=metadata_gateway,
     )
 
     searcher = Searcher(
@@ -258,23 +315,25 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         progress_helper=ProgressTracker(),
         indexer_service=indexer_service,
         event_bus=event_bus,
+        metadata_gateway=metadata_gateway,
     )
 
+    # 目录同步使用由连接预算推导的独立线程池，避免共享池放大并发。
     sync_engine = SyncEngine(
         transfer_engine=transfer_engine,
         transfer_pipeline=transfer_pipeline,
         sync_path_repo=SyncPathRepositoryAdapter(),
         storage_backend_repo=StorageBackendRepositoryAdapter(),
-        thread_executor=thread_executor,
-        sync_workers=4,
+        thread_executor=infra.transfer_sync_executor,
+        transfer_queue_service=sync_queue_service,
     )
 
     sync_service = SyncService(
         sync=sync_engine,
         filetransfer=filetransfer_service,
-        media_cache=MediaCache(),
         thread_executor=thread_executor,
         storage_backend_repo=StorageBackendRepositoryAdapter(),
+        metadata_gateway=metadata_gateway,
     )
 
     file_index_service = FileIndexService(sync_path_repo=SyncPathRepositoryAdapter())
@@ -298,6 +357,7 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         scheduler_core=scheduler_core,
         site_engine=site_engine,
         event_bus=event_bus,
+        metadata_gateway=metadata_gateway,
     )
 
     config_service = ConfigService()
@@ -318,6 +378,7 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         progress_helper=ProgressTracker(),
         event_bus=event_bus,
         intent_resolver=intent_resolver,
+        metadata_gateway=metadata_gateway,
     )
     web_search_service = WebSearchService(
         search_fn=make_web_search_fn(search_orchestrator, SystemConfigService()),
@@ -338,24 +399,25 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
     # 消息定向发送按用户绑定渠道路由
     message.set_channel_binding_service(channel_binding_service)
     user_rss_service = UserRssService(rss_checker=rss_task_service)
+    custom_rss_service = CustomRssSourceService()
 
     douban = DouBan()
     media_info_service = MediaInfoService(
-        media_service=media_service,
         subscribe=subscribe_service,
         media_server=media_server,
-        douban=douban,
+        metadata_gateway=metadata_gateway,
     )
 
     download_service = DownloadService(
         downloader=downloader_core,
         searcher=searcher,
-        media_service=media_service,
         sites=site_cache,
         site_engine=site_engine,
         indexer_service=indexer_service,
         torrent_remover=torrent_remover,
         download_history_repo=DownloadHistoryRepositoryAdapter(),
+        lifecycle=lifecycle_projector,
+        metadata_gateway=metadata_gateway,
     )
 
     plugin_framework_service = PluginFrameworkService(
@@ -365,6 +427,7 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         plugin_registry=infra.plugin_registry,
         plugin_sandbox=infra.plugin_sandbox,
         hook_system=infra.hook_system,
+        metadata_gateway=metadata_gateway,
     )
 
     plugin_market_service = PluginMarketService(
@@ -388,7 +451,7 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
 
     scheduler_service = SchedulerService(scheduler_core=scheduler_core)
 
-    tmdb_blacklist_service = TmdbBlacklistService(media_service=media_service)
+    metadata_blacklist_service = MetadataBlacklistService(metadata_gateway=metadata_gateway)
 
     media_server_config_service = MediaServerConfigService(
         config_repo=MediaServerRepositoryAdapter(),
@@ -399,7 +462,12 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         storage_backend_repo=StorageBackendRepositoryAdapter(),
         media_service=media_service,
         thread_executor=thread_executor,
-        scraper=Scraper(media_service=media_service),
+        scraper=Scraper(
+            media_service=media_service,
+            metadata_gateway=metadata_gateway,
+        ),
+        route_repo=MediaLibraryRouteRepositoryAdapter(),
+        metadata_gateway=metadata_gateway,
     )
     media_library_service = MediaLibraryService(
         media_server=media_server,
@@ -409,13 +477,13 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         media_config_service=media_config_service,
     )
     media_recommendation_service = MediaRecommendationService(
-        media_service=media_service,
         douban=douban,
         bangumi=Bangumi(),
         media_server=media_server,
         subscribe=subscribe_service,
         media_info_service=media_info_service,
         downloader_core=downloader_core,
+        metadata_gateway=metadata_gateway,
     )
 
     system_config_service = SystemConfigService()
@@ -473,10 +541,16 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         indexer_site_config_repo=indexer_site_config_repo,
         site_engine=site_engine,
     )
+    site_sync_service = SiteSyncService(
+        sites=site_cache,
+        site_entity_repo=SiteRepositoryAdapter(),
+        site_engine=site_engine,
+        indexer_helper=infra.indexer_helper,
+    )
 
     # 需要在数据库初始化后构造的服务
     words_service = WordsService(
-        media_cache=MediaCache(),
+        metadata_gateway=metadata_gateway,
         word_repo=CustomWordRepositoryAdapter(),
         group_repo=CustomWordGroupRepositoryAdapter(),
     )
@@ -484,26 +558,29 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         media_info_service=media_info_service,
         subscribe=subscribe_service,
         rss_task_service=rss_task_service,
+        metadata_gateway=metadata_gateway,
     )
     subscribe_history_service = SubscribeHistoryService(
         history_repo=SubscribeHistoryRepositoryAdapter(),
         subscribe=subscribe_service,
         rss_helper=RssHelper(site_engine=site_engine),
+        metadata_gateway=metadata_gateway,
     )
     search_result_service = SearchResultService(
         media_server=media_server,
         subscribe=subscribe_service,
+        metadata_gateway=metadata_gateway,
     )
 
     def _history_poster_resolver(type_value: str, tmdbid: int) -> str:
         """按 (类型, TMDBID) 解析海报 URL：优先缓存，缺失时回源一次并回填缓存."""
         try:
-            mtype = MediaType.from_string(type_value)
-            if mtype not in (MediaType.MOVIE, MediaType.TV, MediaType.ANIME) or not tmdbid:
+            mtype = ProviderMediaType.from_value(type_value)
+            if mtype not in (ProviderMediaType.MOVIE, ProviderMediaType.SERIES, ProviderMediaType.ANIME) or not tmdbid:
                 return ""
-            info = MediaCache().get_tmdb_info(mtype, tmdbid)
+            info = metadata_gateway.cached_details("tmdb", tmdbid, media_type=mtype)
             if not info:
-                info = media_service.get_tmdb_info(mtype, str(tmdbid), chinese=True)  # type: ignore[union-attr]
+                info = metadata_gateway.details("tmdb", tmdbid, media_type=mtype, chinese=True)
             poster_path = (info or {}).get("poster_path") or ""
             return ImageProxy.get_tmdbimage_url(poster_path) if poster_path else ""
         except Exception:
@@ -513,6 +590,19 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         filetransfer=filetransfer_service,
         sync_service=sync_service,
         poster_resolver=_history_poster_resolver,
+        metadata_gateway=metadata_gateway,
+        subscribe_repo=SubscribeRepository(),
+    )
+    library_rename_service = LibraryRenameService(
+        rename_repo=LibraryRenameRepositoryAdapter(),
+        storage_repo=StorageBackendRepositoryAdapter(),
+        media_config_service=media_config_service,
+        media_service=media_service,
+        media_server=media_server,
+        download_repo=DownloadHistoryRepositoryAdapter(),
+        thread_executor=thread_executor,
+        transfer_history_service=transfer_history_service,
+        metadata_gateway=metadata_gateway,
     )
 
     # 回填 PluginSandbox 的服务依赖（供动态加载插件使用）
@@ -534,6 +624,8 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         infra.plugin_sandbox._site_resolver = site_resolver
     if infra.plugin_sandbox._site_service is None:
         infra.plugin_sandbox._site_service = site_service
+    if infra.plugin_sandbox._site_sync_service is None:
+        infra.plugin_sandbox._site_sync_service = site_sync_service
     if infra.plugin_sandbox._event_bus is None:
         infra.plugin_sandbox._event_bus = infra.event_bus
 
@@ -556,6 +648,10 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         site_resolver=site_resolver,
         site_favicon_service=site_favicon_service,
         media_info_service=media_info_service,
+        metadata_service=metadata_service,
+        metadata_admin_service=metadata_admin_service,
+        metadata_gateway=metadata_gateway,
+        discovery_service=discovery_service,
         media_config_service=media_config_service,
         media_file_service=media_file_service,
         media_library_service=media_library_service,
@@ -575,17 +671,21 @@ def build_services(infra: InfrastructureObjects, facades: BusinessFacades) -> Se
         search_orchestrator=search_orchestrator,
         backup_restore_service=backup_restore_service,
         user_manage_service=user_manage_service,
-        tmdb_blacklist_service=tmdb_blacklist_service,
+        metadata_blacklist_service=metadata_blacklist_service,
         download_service=download_service,
         plugin_framework_service=plugin_framework_service,
         plugin_market_service=plugin_market_service,
         storage_backend_service=storage_backend_service,
         search_result_service=search_result_service,
+        scrape_queue_service=scrape_queue_service,
+        transfer_queue_service=transfer_queue_service,
         transfer_history_service=transfer_history_service,
+        library_rename_service=library_rename_service,
         subscribe_calendar_service=subscribe_calendar_service,
         subscribe_history_service=subscribe_history_service,
         words_service=words_service,
         user_rss_service=user_rss_service,
+        custom_rss_service=custom_rss_service,
         site_grant_service=site_grant_service,
         channel_binding_service=channel_binding_service,
     )

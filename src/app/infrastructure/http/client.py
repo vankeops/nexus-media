@@ -5,11 +5,14 @@ import hashlib
 import io
 import threading
 from collections.abc import Callable
-from typing import Any, BinaryIO
+from dataclasses import replace
+from typing import Any, BinaryIO, cast
 
 import httpx2
 
 import log
+from app.infrastructure.http.backends.base import is_tls_transport_error
+from app.infrastructure.http.backends.curl_cffi_backend import CurlCffiBackend
 from app.infrastructure.http.browser_transport import ChromeTransport
 from app.infrastructure.http.cache import HttpCacheConfig
 from app.infrastructure.http.config import HttpClientConfig
@@ -17,6 +20,7 @@ from app.infrastructure.http.exceptions import HttpClientError, HttpRateLimitErr
 from app.infrastructure.http.middleware import HttpMiddleware
 from app.infrastructure.http.retry import HttpRetryConfig
 from app.infrastructure.rate_limiter import RateLimitEngine
+from app.utils.log_redaction import redact_text, redact_url
 
 _global_host_mapping: dict[str, str] = {}
 
@@ -35,7 +39,7 @@ class _ClientPool:
 
     def __init__(self):
         self._lock = threading.RLock()
-        self._clients: dict[tuple, tuple[httpx2.Client, int]] = {}
+        self._clients: dict[tuple, tuple[Any, int]] = {}
 
     def _make_key(self, config: HttpClientConfig) -> tuple:
         headers = tuple(sorted((config.default_headers or {}).items()))
@@ -68,9 +72,13 @@ class _ClientPool:
             config.connect_timeout,
             config.max_connections,
             config.max_keepalive,
+            config.enable_http2,
+            config.backend,
+            config.impersonate or "",
+            config.max_buffered_size,
         ) + browser_key
 
-    def acquire(self, config: HttpClientConfig, builder: Callable[[], httpx2.Client]) -> httpx2.Client:
+    def acquire(self, config: HttpClientConfig, builder: Callable[[], Any]) -> Any:
         key = self._make_key(config)
         with self._lock:
             client, count = self._clients.get(key, (None, 0))
@@ -127,9 +135,21 @@ class HttpClient:
         self._cache = cache
         self._middlewares = middlewares or []
         self._client = _pool.acquire(self._config, self._build_client)
+        self._curl_config: HttpClientConfig | None = None
+        self._curl_client: CurlCffiBackend | None = None
         self._closed = False
 
-    def _build_client(self) -> httpx2.Client:
+    def _ensure_curl_client(self) -> CurlCffiBackend:
+        if self._curl_client is None:
+            curl_config = replace(self._config, backend="curl_cffi")
+            self._curl_config = curl_config
+            curl_client = _pool.acquire(curl_config, lambda: CurlCffiBackend(curl_config))
+            self._curl_client = cast(CurlCffiBackend, curl_client)
+        return cast(CurlCffiBackend, self._curl_client)
+
+    def _build_client(self) -> Any:
+        if self._config.backend == "curl_cffi" and not (self._config.browser and self._config.browser.enabled):
+            return CurlCffiBackend(self._config)
         limits = httpx2.Limits(
             max_connections=self._config.max_connections,
             max_keepalive_connections=self._config.max_keepalive,
@@ -157,12 +177,12 @@ class HttpClient:
                 host = request.url.host
                 mapping = {**_global_host_mapping, **config_map}
                 if host and host in mapping:
-                    log.debug(f"[HostMapping] {host} -> {mapping[host]} ({request.url})")
+                    log.debug(f"[HostMapping] {host} -> {mapping[host]} ({redact_url(str(request.url))})")
                     request.extensions["sni_hostname"] = host
                     request.url = request.url.copy_with(host=mapping[host])
                 return super().handle_request(request)
 
-        transport = _MappedTransport(limits=limits, retries=0)
+        transport = _MappedTransport(limits=limits, retries=0, http2=self._config.enable_http2)
         timeout = httpx2.Timeout(
             self._config.timeout,
             connect=self._config.connect_timeout,
@@ -175,12 +195,14 @@ class HttpClient:
             proxy=self._config.proxy_url,
             auth=self._config.auth,
             headers=self._config.default_headers,
+            http2=self._config.enable_http2,
         )
 
     def request(self, method: str, url: str, **kwargs: Any) -> httpx2.Response:
         """执行 HTTP 请求，tenacity 自动重试 + 异常转换."""
         rate_limit_key = kwargs.pop("rate_limit_key", None)
         rate_limit_rate = kwargs.pop("rate_limit_rate", None)
+        rate_limit_burst = kwargs.pop("rate_limit_burst", None)
         rate_limit_timeout = kwargs.pop("rate_limit_timeout", None)
         raise_for_status = kwargs.pop("raise_for_status", True)
         raise_exception = kwargs.pop("raise_exception", False)
@@ -189,9 +211,13 @@ class HttpClient:
         cache_bypass = kwargs.pop("cache_bypass", False)
 
         if self._rate_limiter and rate_limit_key and rate_limit_rate:
+            # 未显式指定超时时给有限默认值，避免桶耗尽时无限阻塞
+            if rate_limit_timeout is None:
+                rate_limit_timeout = 30.0
             acquired = self._rate_limiter.acquire(
                 key=rate_limit_key,
                 rate=rate_limit_rate,
+                burst=rate_limit_burst,
                 timeout=rate_limit_timeout,
             )
             if not acquired:
@@ -205,7 +231,10 @@ class HttpClient:
 
         def _do_request() -> httpx2.Response:
             response = self._client.request(method, url, **kwargs)
-            if raise_on_error:
+            # httpx 的 raise_for_status 对 3xx 也会抛错；重定向应交给调用方处理
+            # （如 Prowlarr/Jackett 下载接口 302 到 magnet:，需读 Location 自行跟进），
+            # 故仅在真正的错误状态码（>=400）时抛错。
+            if raise_on_error and response.status_code >= 400:
                 response.raise_for_status()
             return response
 
@@ -217,14 +246,29 @@ class HttpClient:
             for mw in self._middlewares:
                 tmp_request = mw.process_request(tmp_request)
 
+        result: httpx2.Response | None = None
         try:
             result = self._retry(_do_request)
-        except httpx2.HTTPError as e:
-            err = HttpClientError.from_httpx(e)
-            if isinstance(err, HttpSSLError):
-                log.warn(f"[HttpClient]SSL/TLS 请求失败: {method} {url} - {err}")
-                raise err
-            raise err from e
+        except Exception as e:
+            if self._config.backend == "auto" and self._config.backend_retry_on_tls and is_tls_transport_error(e):
+                log.warn(
+                    f"[HttpClient]TLS 指纹连接失败，切换 curl_cffi: {method} {redact_url(str(url))} - {redact_text(e)}"
+                )
+                try:
+                    curl = self._ensure_curl_client()
+                    result = self._retry(lambda: curl.request(method, url, **kwargs))
+                except Exception as curl_exc:
+                    e = curl_exc
+                else:
+                    # curl 成功后继续走响应中间件/缓存
+                    pass
+            if result is None:
+                if isinstance(e, httpx2.HTTPError):
+                    err = HttpClientError.from_httpx(e)
+                    if isinstance(err, HttpSSLError):
+                        log.warn(f"[HttpClient]SSL/TLS 请求失败: {method} {redact_url(str(url))} - {redact_text(err)}")
+                    raise err from e
+                raise HttpClientError(str(e)) from e
 
         # 响应中间件链路
         for mw in self._middlewares:
@@ -273,6 +317,15 @@ class HttpClient:
             return
         self._closed = True
         _pool.release(self._config)
+        if self._curl_config is not None:
+            _pool.release(self._curl_config)
+            self._curl_config = None
+            self._curl_client = None
+
+    def __del__(self):
+        # 兜底释放：调用方忘记 close 时，对象回收即归还连接池引用，避免引用计数泄漏
+        with contextlib.suppress(Exception):
+            self.close()
 
     def __enter__(self):
         return self

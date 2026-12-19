@@ -231,7 +231,7 @@ class TestSignerLoginDispatch:
         login_browser_handler.signin.assert_called_once()
         engine._registry.get_login.assert_not_called()
 
-    def test_login_refresh_not_recorded_as_signed(self):
+    def test_login_refresh_recorded_as_signed(self):
         ctx = MagicMock()
         cache = MagicMock()
         cache.get_site_dict.return_value = [{"name": "蝶粉", "id": 42}]
@@ -256,7 +256,38 @@ class TestSignerLoginDispatch:
             update_history=update_history,
         )
 
-        assert history["2026-09-15"]["sign"] == []
+        assert history["2026-09-15"]["sign"] == ["42"]
         assert history["2026-09-15"]["retry"] == []
         ctx._message.send_site_signin_message.assert_called_once()
         assert "[蝶粉]登录态已刷新" in ctx._message.send_site_signin_message.call_args.args[0]
+
+
+class TestTurnstileFailureReason:
+    def test_load_failure(self):
+        reason = BrowserSigninHandler._turnstile_failure_reason(
+            "<div>验证程序长时间未加载完成，请将 challenges.cloudflare.com 加入代理规则后重试。</div>"
+        )
+        assert "资源加载失败" in reason
+        assert "challenges.cloudflare.com" in reason
+
+    def test_expired(self):
+        reason = BrowserSigninHandler._turnstile_failure_reason("<div>验证已过期，请刷新重试</div>")
+        assert "已过期" in reason
+
+    def test_generic_pending(self):
+        reason = BrowserSigninHandler._turnstile_failure_reason("<div class='cf-turnstile'></div>")
+        assert "未通过" in reason
+
+
+def test_signin_skips_when_distributed_lock_held():
+    engine = TestSignerLoginDispatch._engine()
+    lock = MagicMock()
+    lock.acquire.return_value = False
+    lock.last_error = None
+    manager = MagicMock()
+    manager.create_lock.return_value = lock
+    with patch(
+        "app.plugin_framework.builtin_plugins.autosignin.backend.signer.get_lock_manager",
+        return_value=manager,
+    ):
+        assert engine._signin_site({"id": "1", "name": "测试站"}) == ""

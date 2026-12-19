@@ -10,21 +10,24 @@
 
 import difflib
 import re
+import time
 
 import log
 from app.core.settings import settings
 from app.db.repositories.config_repo_adapter import FilterGroupRepositoryAdapter, FilterRuleRepositoryAdapter
 from app.domain.enums import ProgressKey
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import CORE_CONTENT_PROFILES, ProviderMediaType
+from app.domain.parsed_torrent import ParsedTorrent
 from app.indexer.core.batch_identifier import BatchIdentifier
 from app.indexer.core.filter_engine import IndexerFilterEngine
 from app.indexer.core.miss_collector import get_miss_collector
 from app.indexer.core.models import FilterStats, SearchCandidate
 from app.infrastructure.cache_system import get_cache_manager
-from app.infrastructure.progress import ProgressTracker
+from app.infrastructure.progress import ProgressTracker, ScopedProgressTracker
 from app.media.identity.matcher import get_target_matcher
 from app.media.identity.models import EDITION_MARKERS as _EDITION_MARKERS
-from app.media.parser.parse_cache import cached_meta_info
+from app.media.models import MediaInfo
+from app.media.parser._metainfo import meta_info
 from app.utils import StringUtils
 
 # 字幕/配音标签前缀（如 "中字攻壳机动队"），会污染名称比较需剥除
@@ -32,6 +35,41 @@ _CN_TAG_PREFIX_RE = re.compile(r"^(?:官方中字|中文字幕|中文字|中字|
 
 # 命中置信度低于该值告警（canary：与 IdentityResolver._LOW_CONFIDENCE_WARN 一致）
 _LOW_CONFIDENCE_WARN = 0.65
+
+_MANGA_RESOURCE_HINTS = (
+    "汉化组",
+    "漢化組",
+    "单行本",
+    "單行本",
+    "manga",
+    "comic",
+)
+
+_AUDIO_RESOURCE_HINTS = (
+    "有声读物",
+    "有声书",
+    "广播剧",
+    ".m4b",
+    ".mp3",
+    ".flac",
+    ".ape",
+)
+
+
+def _is_audio_resource(name: str, labels: object, description: object) -> bool:
+    """识别音频/有声书资源，避免电影搜索把演播音频当成视频资源。"""
+    text = f"{name or ''} {labels or ''} {description or ''}".lower()
+    if any(hint in text for hint in _AUDIO_RESOURCE_HINTS):
+        return True
+    return "演播" in text and ("aac" in text or "m4b" in text)
+
+
+def _is_manga_resource(name: str, labels: object, description: object) -> bool:
+    """识别漫画/汉化资源；视频资源误匹配漫画会污染搜索结果。"""
+    text = f"{name or ''} {labels or ''} {description or ''}".lower()
+    if any(hint in text for hint in _MANGA_RESOURCE_HINTS):
+        return True
+    return ("vol." in text or "vol " in text) and ("chap." in text or "chapter" in text)
 
 
 def _strip_cn_tag_prefix(name: str) -> str:
@@ -60,6 +98,17 @@ class ResultFilter:
         self._group_repo = filter_group_repo or FilterGroupRepositoryAdapter()
         self._rule_repo = filter_rule_repo or FilterRuleRepositoryAdapter()
         self._rule_cache = {}
+        # 规则缓存时间戳/TTL：兜底应对“绕过应用直接改库”的场景，避免必须重启才能生效
+        self._rule_cache_ts = 0.0
+        try:
+            self._rule_cache_ttl = float((settings.get("filter") or {}).get("rule_cache_ttl", 30) or 0)
+        except TypeError, ValueError:
+            self._rule_cache_ttl = 30.0
+
+    def clear_cache(self):
+        """清空规则缓存（规则/分组变更后由 FilterService 通知调用）。"""
+        self._rule_cache.clear()
+        self._rule_cache_ts = 0.0
 
     def _get_rules(self, rulegroup_id=None):
         """
@@ -68,7 +117,8 @@ class ResultFilter:
         :return: (rulegroup_info: dict, filters: list)
         """
         cache_key = rulegroup_id if rulegroup_id is not None else "__default__"
-        if cache_key in self._rule_cache:
+        cache_fresh = self._rule_cache_ttl <= 0 or (time.monotonic() - self._rule_cache_ts) < self._rule_cache_ttl
+        if cache_key in self._rule_cache and cache_fresh:
             return self._rule_cache[cache_key]
 
         if rulegroup_id:
@@ -102,6 +152,7 @@ class ResultFilter:
                 )
 
         self._rule_cache[cache_key] = (rulegroup_info, filters)
+        self._rule_cache_ts = time.monotonic()
         log.info(
             f"[ResultFilter]加载规则组: {rulegroup_info.get('name')} "
             f"(ID={rulegroup_info.get('id')}), 规则数: {len(filters)}"
@@ -143,26 +194,32 @@ class ResultFilter:
         """
         if not meta_info or not match_media:
             return False
-
         # 年份冲突拒绝：种子有年份且与订阅年份偏差超过1年 → 不匹配
         meta_year = str(meta_info.year or "").strip()
         match_year = str(match_media.year or "").strip()
-        if meta_year and match_year and meta_year.isdigit() and match_year.isdigit():
+        if (
+            meta_year
+            and match_year
+            and meta_year.isdigit()
+            and match_year.isdigit()
+            and int(meta_year) > 0
+            and int(match_year) > 0
+        ):
             if abs(int(meta_year) - int(match_year)) > 1:
                 return False
 
         # 类型冲突拒绝：电影 ≠ 剧集/动漫（互斥），动漫和剧集双向兼容
-        _anime_tv = {MediaType.TV, MediaType.ANIME}
+        _anime_tv = {ProviderMediaType.SERIES, ProviderMediaType.ANIME}
         _torrent_type = meta_info.type
-        if not _torrent_type or _torrent_type == MediaType.TV:
+        if not _torrent_type or _torrent_type == ProviderMediaType.SERIES:
             _source = str(meta_info.rev_string or meta_info.org_string or "")
             if re.search(r"(?i)\[movie[^\[\]]*\]", _source):
-                _torrent_type = MediaType.MOVIE
+                _torrent_type = ProviderMediaType.MOVIE
         if (
             _torrent_type
-            and _torrent_type != MediaType.UNKNOWN
+            and _torrent_type != ProviderMediaType.UNKNOWN
             and match_media.type
-            and match_media.type != MediaType.UNKNOWN
+            and match_media.type != ProviderMediaType.UNKNOWN
         ):
             if not ({_torrent_type, match_media.type} <= _anime_tv):
                 if _torrent_type != match_media.type:
@@ -171,9 +228,13 @@ class ResultFilter:
         def _norm(name):
             if not name:
                 return ""
-            return _strip_cn_tag_prefix(
+            cleaned = _strip_cn_tag_prefix(
                 StringUtils.handler_special_chars(str(name)).upper().strip()  # type: ignore[union-attr]
             )
+            # 年份/季号由独立字段处理，不能把 2026、第二季、S02 当作标题的一部分
+            cleaned = re.sub(r"第\s*[0-9一二三四五六七八九十]+\s*季", " ", cleaned)
+            cleaned = re.sub(r"(?i)(?:[Ss]|Season\s*)\s*\d{1,2}\b", " ", cleaned)
+            return re.sub(r"(?<!\d)(?:19|20)\d{2}(?!\d)", "", cleaned).strip()
 
         # 中文虚词归一化：去掉 "的"/"之"/"与"/"和" 等，解决 "黄泉使者" vs "黄泉的使者"
         def _cn_simplify(name):
@@ -190,7 +251,7 @@ class ResultFilter:
             source = mi.org_string or mi.rev_string or ""
             found = re.findall(r"(?<!\d)(19\d{2}|20[0-4]\d)(?!\d)", str(source))
             for y in found:
-                if y.isdigit() and expected_year.isdigit():
+                if y.isdigit() and expected_year.isdigit() and int(expected_year) > 0:
                     if abs(int(y) - int(expected_year)) > 1:
                         return y
             return None
@@ -203,21 +264,43 @@ class ResultFilter:
             _norm(match_media.en_name),
             _norm(match_media.original_title),
         }
+        # provider 别名（如猪猪的 "Lets Go"）也必须参与召回，不能只比 title/en_name。
+        for alias in getattr(match_media, "aliases", None) or []:
+            match_names.add(_norm(alias))
         match_names.discard("")
 
         meta_names = {
             _norm(meta_info.title),
             _norm(meta_info.cn_name),
             _norm(meta_info.en_name),
+            _norm(getattr(meta_info, "description", "")),
         }
         meta_names.discard("")
+
+        # 简介可能包含中文别名；标题为英文时，不能因标题语言不同直接拒绝。
+        description_norm = _norm(getattr(meta_info, "description", ""))
+        if description_norm:
+            for match_name in match_names:
+                if match_name and match_name in description_norm:
+                    return True
 
         if not match_names or not meta_names:
             return False
 
+        # 成人标题通常是“品牌 + 演员/日期/分辨率”，不能用整串比例做快速门禁
+        if str(getattr(match_media, "content_profile", "") or "") not in ("", "default"):
+            for mn in meta_names:
+                for mmn in match_names:
+                    if len(mmn) >= 3 and (mn.startswith(mmn) or mmn.startswith(mn)):
+                        return True
+
         if meta_names & match_names:
             # 所有 meta 名都在 match 中才算可靠；否则另一半名包含区分信息
             if meta_names.issubset(match_names):
+                return True
+            # 去掉年份后存在完整长名相等，视为同一作品（如 Resident Evil 2026 vs Resident Evil）
+            shared = meta_names & match_names
+            if any(len(name) >= 6 for name in shared):
                 return True
             # 有多个名称但未全部匹配 → 存在区分信息，不走快速匹配
             if len(meta_names) > 1:
@@ -234,6 +317,9 @@ class ResultFilter:
                 # 子串匹配：两个方向用不同阈值
                 # 订阅名 in 种子名（如 "GHOSTINTHESHELL" in "GHOSTINTHESHELLSAC2045S02"）→ 高阈值防误匹配
                 # 种子名 in 订阅名 → 低阈值（订阅更具体）
+                if _has_cjk(mn) and _has_cjk(mmn) and mmn.startswith(mn) and len(mn) >= 3:
+                    # “凡人修仙传” vs “凡人修仙传：星海飞驰” 属于同一主系列。
+                    return True
                 if _has_cjk(mn) == _has_cjk(mmn):
                     if mmn in mn:
                         if len(mmn) / len(mn) >= 0.85:
@@ -347,10 +433,145 @@ class ResultFilter:
         return False
 
     @staticmethod
+    def _is_second_season_title(name: str) -> bool:
+        """识别标题中的第二季标记；豆瓣单季条目常把“2”写在标题里而非 S02."""
+        text = str(name or "")
+        return bool(
+            re.search(
+                r"(?:第\s*[二2]\s*季|\bS02\b|\bSeason[ ._-]?2\b|\bPart[ ._-]?2\b|\bII\b|"
+                r"[\u4e00-\u9fffA-Za-z][ ._-]2(?:[ ._-]|$))",
+                text,
+                re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _title_specific_without_year(torrent_name: str, match_media) -> bool:
+        """无年份时判断标题是否足够具体，避免只命中系列前缀.
+
+        允许：Resident Evil The Umbrella Chronicles（同作品完整标题）
+        拒绝：RESIDENT EVIL 2 -CODEX（只命中 Resident Evil，且多出续集数字）
+        """
+        text = re.sub(r"-[a-z0-9@._]+$", " ", str(torrent_name or ""), flags=re.IGNORECASE)
+        compact = "".join(ch for ch in text.casefold() if ch.isalnum())
+        tokens = re.findall(r"[a-z]+|\d+", text.casefold())
+        tech_tokens = {
+            "pc",
+            "act",
+            "repack",
+            "proper",
+            "internal",
+            "complete",
+            "multi",
+            "dual",
+            "web",
+            "webdl",
+            "webrip",
+            "bluray",
+            "blu",
+            "ray",
+            "remux",
+            "hdrip",
+            "dvdrip",
+            "brrip",
+            "bdrip",
+            "hdtv",
+            "uhd",
+            "4k",
+            "2160p",
+            "1080p",
+            "720p",
+            "480p",
+            "hdr",
+            "hdr10",
+            "dv",
+            "dolby",
+            "vision",
+            "10bit",
+            "8bit",
+            "hevc",
+            "avc",
+            "h264",
+            "h265",
+            "x264",
+            "x265",
+            "av1",
+            "ddp",
+            "dd",
+            "dts",
+            "truehd",
+            "atmos",
+            "aac",
+            "ac3",
+            "flac",
+            "lpcm",
+            "audio",
+            "audios",
+            "sub",
+            "subs",
+            "chs",
+            "cht",
+            "gb",
+            "big5",
+            "itunes",
+            "amzn",
+            "nf",
+            "dsnp",
+            "hmax",
+            "ma",
+            "dl",
+            "p",
+            "i",
+            "hdr10plus",
+            "diy",
+            "remastered",
+            "uncut",
+            "extended",
+            "theatrical",
+            "imax",
+        }
+        for attr in ("original_title", "en_name", "title", "cn_name"):
+            candidate = str(getattr(match_media, attr, "") or "").strip()
+            if not candidate:
+                continue
+            cand_compact = "".join(ch for ch in candidate.casefold() if ch.isalnum())
+            if not cand_compact:
+                continue
+            if any("\u4e00" <= ch <= "\u9fff" for ch in candidate):
+                if cand_compact in compact:
+                    return True
+                continue
+            cand_tokens = re.findall(r"[a-z]+|\d+", candidate.casefold())
+            if not cand_tokens:
+                continue
+            for index in range(len(tokens) - len(cand_tokens) + 1):
+                if tokens[index : index + len(cand_tokens)] != cand_tokens:
+                    continue
+                rest = tokens[:index] + tokens[index + len(cand_tokens) :]
+                if rest and rest[0].isdigit() and 1 <= int(rest[0]) <= 9:
+                    continue
+                # 多出来的英文词必须是技术/版本标记；Requiem、trilogy、collection 等
+                # 说明是另一部作品或合集，不能因为共享系列名就匹配。
+                unknown = [token for token in rest if token.isalpha() and token not in tech_tokens]
+                if not unknown:
+                    return True
+        return False
+
+    @staticmethod
+    def _allow_without_year(cand, torrent_name: str, match_media) -> bool:
+        """内容编号/身份已锚定（identity_anchored）时不再用无年份标题规则误杀."""
+        if getattr(cand, "identity_anchored", False):
+            return True
+        return ResultFilter._title_specific_without_year(torrent_name, match_media)
+
+    @staticmethod
     def _type_compatible(a, b):
         if a == b:
             return True
-        return bool(a in (MediaType.TV, MediaType.ANIME) and b in (MediaType.TV, MediaType.ANIME))
+        return bool(
+            a in (ProviderMediaType.SERIES, ProviderMediaType.ANIME)
+            and b in (ProviderMediaType.SERIES, ProviderMediaType.ANIME)
+        )
 
     def local_filter(self, result_array, filter_args, match_media=None, search_name=""):
         """
@@ -379,6 +600,31 @@ class ResultFilter:
                 stats.index_error += 1
                 continue
 
+            # 外部 HTTP/索引器 provider 在无元数据匹配的手动搜索中直出，
+            # 避免成人番号等无法被本地解析器识别的标题被过滤掉。
+            if item.get("_external_indexer") and not match_media:
+                # 直出也要先解析标题，保留动漫/剧集的季集信息；
+                # 只有完全无法解析时才退回 movie。
+                mi = meta_info(title=torrent_name, subtitle=description)
+                if not mi.get_name():
+                    mi = meta_info(title=torrent_name, subtitle=description, mtype=ProviderMediaType.MOVIE)
+                mi.set_torrent_info(
+                    site=item.get("_indexer_name", ""),
+                    site_order=item.get("_indexer_order", 0),
+                    enclosure=item.get("enclosure") or "",
+                    size=item.get("size"),
+                    seeders=item.get("seeders"),
+                    peers=item.get("peers"),
+                    description=description,
+                    page_url=item.get("page_url"),
+                    upload_volume_factor=item.get("uploadvolumefactor") or 1.0,
+                    download_volume_factor=item.get("downloadvolumefactor") or 1.0,
+                )
+                if mi not in direct_results:
+                    stats.index_sucess += 1
+                    direct_results.append(mi)
+                continue
+
             enclosure = item.get("enclosure")
             size = item.get("size")
             seeders = item.get("seeders")
@@ -402,7 +648,20 @@ class ResultFilter:
                 stats.index_rule_fail += 1
                 continue
 
-            mi = cached_meta_info(title=torrent_name, subtitle=f"{labels} {description}")
+            profile = str(filter_args.get("content_profile") or "").strip()
+            # 解析缓存只能加速，不能决定正确性：每次从原始标题重新解析，避免旧缓存
+            # 把 SFSub 这类标题解析成 type=unknown/episode=None 后污染整条管道。
+            mtype = ProviderMediaType.MOVIE if profile and profile not in CORE_CONTENT_PROFILES else None
+            mi = meta_info(
+                title=torrent_name,
+                subtitle=f"{labels} {description}",
+                mtype=mtype,
+            )
+            mi.parsed_seed = ParsedTorrent.from_media(mi)
+            # quick_name_match 会用 description 里的中文别名做召回；必须在身份门禁前写入，
+            # 否则英文标题的单集（如 Lets Go S01E24）会因缺少中文名被误拒绝。
+            if description and not getattr(mi, "description", None):
+                mi.description = description
             # 若标题未解析出中文名，尝试从 description 中提取与目标媒体匹配的中文短语
             if not mi.cn_name and description and match_media:
                 desc = str(description)
@@ -418,14 +677,41 @@ class ResultFilter:
                         p_norm = str(StringUtils.handler_special_chars(phrase)).upper().strip()
                         m_norm = str(StringUtils.handler_special_chars(match_media.cn_name or "")).upper().strip()
                         t_norm = str(StringUtils.handler_special_chars(match_media.title or "")).upper().strip()
-                        if p_norm and (p_norm == m_norm or p_norm == t_norm or p_norm in m_norm or m_norm in p_norm):
+                        matched_cn = bool(m_norm and (p_norm == m_norm or p_norm in m_norm or m_norm in p_norm))
+                        matched_title = bool(t_norm and (p_norm == t_norm or p_norm in t_norm or t_norm in p_norm))
+                        if p_norm and (matched_cn or matched_title):
                             _, cleaned, _, _, _, _ = StringUtils.get_keyword_from_string(phrase)
                             # 剥除字幕/配音标签前缀（如 "中字攻壳机动队" → "攻壳机动队"）
                             mi.cn_name = _strip_cn_tag_prefix(cleaned or phrase)
                             log.info(f"[ResultFilter]{torrent_name} 从 description 提取中文名: {mi.cn_name}")
                             break
+            # 非默认内容画像可能只有番号/内容 ID（没有中英文标题）；用搜索目标锚点做通用兜底，
+            # 不在这层写死任何 provider 或内容类型。
+            if not mi.get_name() and match_media:
+                name_candidates = [
+                    getattr(match_media, "title", None),
+                    getattr(match_media, "cn_name", None),
+                    getattr(match_media, "en_name", None),
+                    getattr(match_media, "anchor_external_id", None),
+                ]
+                for candidate in name_candidates:
+                    candidate_text = str(candidate or "").strip()
+                    if len(_norm(candidate_text)) >= 3 and _norm(candidate_text) in _norm(torrent_name):
+                        fallback_name = str(getattr(match_media, "title", None) or candidate_text)
+                        if StringUtils.is_all_chinese(fallback_name):
+                            mi.cn_name = fallback_name
+                        else:
+                            mi.en_name = fallback_name
+                        mi.title = fallback_name
+                        mi.org_string = torrent_name
+                        break
+
             if not mi.get_name():
-                log.info(f"[ResultFilter]{torrent_name} 无法识别到名称")
+                log.info(
+                    f"[ResultFilter]{torrent_name} 无法识别到名称 "
+                    f"(cn={mi.cn_name!r}, en={mi.en_name!r}, "
+                    f"org={getattr(mi, 'org_string', None)!r})"
+                )
                 stats.index_match_fail += 1
                 continue
 
@@ -437,7 +723,19 @@ class ResultFilter:
                 labels=labels,
             )
 
-            if mi.type == MediaType.TV and filter_args.get("type") == MediaType.MOVIE:
+            target_type = filter_args.get("type")
+            target_type_value = target_type.value if hasattr(target_type, "value") else str(target_type or "")
+            if target_type_value in {"movie", "tv", "anime"} and _is_audio_resource(torrent_name, labels, description):
+                log.info(f"[ResultFilter]{torrent_name} 是音频/有声书资源，不匹配 {target_type_value}")
+                stats.index_rule_fail += 1
+                continue
+
+            if target_type_value in {"movie", "tv", "anime"} and _is_manga_resource(torrent_name, labels, description):
+                log.info(f"[ResultFilter]{torrent_name} 是漫画/汉化资源，不匹配 {target_type_value}")
+                stats.index_rule_fail += 1
+                continue
+
+            if mi.type == ProviderMediaType.SERIES and filter_args.get("type") == ProviderMediaType.MOVIE:
                 log.info(
                     f"[ResultFilter]{torrent_name} 是 {mi.type.value}，不匹配类型：{filter_args.get('type').value}"
                 )
@@ -467,8 +765,11 @@ class ResultFilter:
                             )
                             stats.index_match_fail += 1
                             continue
+                # 先写入简介，quick_name_match 才能用中文别名匹配英文标题。
+                if description and not getattr(mi, "description", None):
+                    mi.description = description
                 # search_name 伪匹配：种子名与搜索词差异大时跳过
-                if search_name and mi.get_name():
+                if search_name and mi.get_name() and match_media:
                     _sn_norm = _norm(search_name)
                     _mi_norm = _norm(mi.get_name())
                     if _sn_norm and _mi_norm and len(_sn_norm) >= 3 and len(_mi_norm) >= 3:
@@ -481,6 +782,10 @@ class ResultFilter:
                                 )
                                 stats.index_match_fail += 1
                                 continue
+                if search_name and not mi.title:
+                    mi.title = search_name
+                if search_name and not mi.cn_name and StringUtils.is_all_chinese(search_name):
+                    mi.cn_name = search_name
                 media_info = mi
                 media_info.set_torrent_info(
                     site=indexer_name,
@@ -510,7 +815,7 @@ class ResultFilter:
                         item=item,
                         meta_info=mi,
                         res_order=res_order,
-                        skip_tmdb=True,
+                        identity_anchored=True,
                         media_info=self._media.merge_media_info(mi, match_media),
                         indexer_name=indexer_name,
                         indexer_order=indexer_order,
@@ -519,20 +824,14 @@ class ResultFilter:
                 )
                 continue
 
-            qnm_result = self.quick_name_match(mi, match_media)
-            log.info(
-                f"[ResultFilter]{torrent_name} quick_name_match: {qnm_result}, "
-                f"meta_name={mi.get_name()}, match_name={match_media.get_name()}"
-            )
-            if qnm_result:
-                # ADR-014：qnm 降级为召回门，命中不再直通，交 BatchIdentifier 身份层识别
-                log.info(f"[ResultFilter]{torrent_name} 快速名称匹配，走身份层识别")
+            if not match_media:
+                # 没有元数据身份时，手动关键词搜索不能再用名称门禁全部拒绝。
                 candidates.append(
                     SearchCandidate(
                         item=item,
                         meta_info=mi,
                         res_order=res_order,
-                        skip_tmdb=False,
+                        identity_anchored=True,
                         media_info=mi,
                         indexer_name=indexer_name,
                         indexer_order=indexer_order,
@@ -541,7 +840,36 @@ class ResultFilter:
                 )
                 continue
 
-            # cn_name 部分匹配但 en_name 别名不同 → 低置信走 TMDB 识别
+            qnm_result = self.quick_name_match(mi, match_media)
+            anchor_provider = str(getattr(match_media, "anchor_provider", "") or "")
+            raw_tmdb = str(getattr(match_media, "tmdb_id", "") or "")
+            external_identity_anchor = bool(
+                (anchor_provider and anchor_provider != "tmdb")
+                or getattr(match_media, "douban_id", None)
+                or (raw_tmdb and not raw_tmdb.isdigit())
+            )
+            log.info(
+                f"[ResultFilter]{torrent_name} quick_name_match: {qnm_result}, "
+                f"meta_name={mi.get_name()}, match_name={match_media.get_name()}"
+            )
+            if qnm_result:
+                # ADR-014：qnm 降级为召回门；非 TMDB 锚点直接走本地匹配，不再调用 TMDB
+                log.info(f"[ResultFilter]{torrent_name} 快速名称匹配，走身份层识别")
+                candidates.append(
+                    SearchCandidate(
+                        item=item,
+                        meta_info=mi,
+                        res_order=res_order,
+                        identity_anchored=external_identity_anchor,
+                        media_info=mi,
+                        indexer_name=indexer_name,
+                        indexer_order=indexer_order,
+                        indexer_public=indexer_public,
+                    )
+                )
+                continue
+
+            # cn_name 部分匹配但 en_name 别名不同 → 低置信候选
             _mi_names = set()
             for n in (mi.title, mi.cn_name, mi.en_name):
                 if n and isinstance(n, str):
@@ -553,13 +881,13 @@ class ResultFilter:
             _mi_names.discard("")
             _mm_names.discard("")
             if _mi_names & _mm_names:
-                log.info(f"[ResultFilter]{torrent_name} 中文名匹配但英文名不同，低置信走 TMDB")
+                log.info(f"[ResultFilter]{torrent_name} 中文名匹配但英文名不同，低置信走本地匹配")
                 candidates.append(
                     SearchCandidate(
                         item=item,
                         meta_info=mi,
                         res_order=res_order,
-                        skip_tmdb=False,
+                        identity_anchored=external_identity_anchor,
                         media_info=mi,
                         indexer_name=indexer_name,
                         indexer_order=indexer_order,
@@ -580,12 +908,54 @@ class ResultFilter:
         """ADR-014 P3 灰度开关：TargetMatcher 统一判等"""
         return bool(settings.get("laboratory").get("target_matcher"))
 
+    @staticmethod
+    def _apply_parsed_season_episode(media_info: MediaInfo, parsed_info: MediaInfo) -> MediaInfo:
+        """季集/资源标签是种子属性，身份缓存不能覆盖它们。"""
+        if media_info.seeds_season is not None or media_info.seeds_episode is not None:
+            # remap 已生效的季集优先；缺失字段仍从当前种子补。
+            if media_info.begin_episode is None and parsed_info.begin_episode is not None:
+                media_info.begin_episode = parsed_info.begin_episode
+                media_info.end_episode = parsed_info.end_episode
+            for field in (
+                "resource_team",
+                "resource_pix",
+                "resource_type",
+                "resource_effect",
+                "video_encode",
+                "audio_encode",
+            ):
+                if not getattr(media_info, field, None):
+                    value = getattr(parsed_info, field, None)
+                    if value:
+                        setattr(media_info, field, value)
+            media_info.parsed_seed = ParsedTorrent.from_media(media_info)
+            return media_info
+        for field in (
+            "resource_team",
+            "resource_pix",
+            "resource_type",
+            "resource_effect",
+            "video_encode",
+            "audio_encode",
+        ):
+            value = getattr(parsed_info, field, None)
+            if value:
+                setattr(media_info, field, value)
+        if parsed_info.begin_episode is not None:
+            media_info.begin_episode = parsed_info.begin_episode
+            media_info.end_episode = parsed_info.end_episode
+        if parsed_info.begin_season is not None:
+            media_info.begin_season = parsed_info.begin_season
+            media_info.end_season = parsed_info.end_season
+        media_info.parsed_seed = ParsedTorrent.from_media(media_info)
+        return media_info
+
     def match_filter(
         self,
         candidates,
         match_media,
         filter_args,
-        progress: ProgressTracker | None = None,
+        progress: ProgressTracker | ScopedProgressTracker | None = None,
         progress_key=ProgressKey.Search,
     ):
         """
@@ -628,10 +998,10 @@ class ResultFilter:
             indexer_name = cand.indexer_name
             indexer_order = cand.indexer_order
 
-            if cand.skip_tmdb:
+            if cand.identity_anchored:
                 media_info = cand.media_info
                 log.info(
-                    f"[ResultFilter]{torrent_name} skip_tmdb=True, merged_media_info: "
+                    f"[ResultFilter]{torrent_name} identity_anchored=True, merged_media_info: "
                     f"tmdb_id={media_info.tmdb_id}, type={media_info.type}, "
                     f"season={media_info.begin_season}, episode={media_info.begin_episode}"
                 )
@@ -647,7 +1017,7 @@ class ResultFilter:
                 if media_info is not None:
                     log.info(
                         f"[ResultFilter]{torrent_name} 从缓存获取: {cache_key}, "
-                        f"tmdb_id={media_info.tmdb_id}, tmdb_info={media_info.tmdb_info is not None}"
+                        f"tmdb_id={media_info.tmdb_id}, tmdb_info={media_info.provider_data is not None}"
                     )
 
                 if not media_info:
@@ -655,7 +1025,7 @@ class ResultFilter:
                     stats.index_error += 1
                     continue
 
-                if not media_info.tmdb_info:
+                if not media_info.provider_data:
                     # 低置信（仅有中文名）且 TMDB 未识别 → 拒绝，不用回退
                     if not meta_info.en_name and meta_info.cn_name:
                         log.info(f"[ResultFilter]{torrent_name} ({cache_key}) 仅中文名低置信匹配 + TMDB 未识别，拒绝")
@@ -682,12 +1052,18 @@ class ResultFilter:
                         continue
                 elif self._use_target_matcher():
                     # ADR-014 P3：TargetMatcher 统一判等（ID 判等 + edition 距离，可解释）
+                    if match_media is None:
+                        stats.index_match_fail += 1
+                        continue
                     result = get_target_matcher().match(media_info, match_media)
                     if not result.matched:
                         log.info(f"[ResultFilter]{torrent_name} ({cache_key}) {result.reason}")
                         stats.index_match_fail += 1
                         continue
                     media_info = self._media.merge_media_info(media_info, match_media)
+                elif match_media is None:
+                    stats.index_match_fail += 1
+                    continue
                 elif str(media_info.tmdb_id) != str(match_media.tmdb_id):
                     media_type_str = media_info.type.value if media_info.type else "Unknown"
                     match_type_str = match_media.type.value if match_media.type else "Unknown"
@@ -701,15 +1077,30 @@ class ResultFilter:
                 else:
                     media_info = self._media.merge_media_info(media_info, match_media)
 
-            # 每条结果保留自己的种子标题（缓存对象的 org_string 是组代表的标题）
+            # 季集和种子标题属于单条结果；身份缓存只提供作品级元数据。
+            media_info = self._apply_parsed_season_episode(media_info, meta_info)
             if meta_info.org_string:
                 media_info.org_string = meta_info.org_string
 
+            if (
+                filter_args.get("type") == ProviderMediaType.MOVIE
+                and match_media is not None
+                and not str(media_info.year).isdigit()
+                # identity_anchored 表示已由内容编号/外部身份锚定；编号本身足够唯一，
+                # 不应用“无年份+系列前缀”规则误杀只有编号、没有年份的标题。
+                and not self._allow_without_year(cand, torrent_name, match_media)
+            ):
+                log.info(f"[ResultFilter]{torrent_name} 无年份且标题只命中系列前缀，不匹配 {match_media.year} 年的电影")
+                stats.index_rule_fail += 1
+                continue
+
             if filter_args.get("type"):
-                if (filter_args.get("type") == MediaType.TV and media_info.type == MediaType.MOVIE) or (
-                    filter_args.get("type") == MediaType.MOVIE and media_info.type == MediaType.TV
+                if (
+                    filter_args.get("type") == ProviderMediaType.SERIES and media_info.type == ProviderMediaType.MOVIE
+                ) or (
+                    filter_args.get("type") == ProviderMediaType.MOVIE and media_info.type == ProviderMediaType.SERIES
                 ):
-                    display_name = cache_key if not cand.skip_tmdb else torrent_name
+                    display_name = cache_key if not cand.identity_anchored else torrent_name
                     log.info(
                         f"[ResultFilter]{display_name} 是 {media_info.type.value}/"
                         f"{media_info.tmdb_id}，不是 {filter_args.get('type').value}"
@@ -717,9 +1108,9 @@ class ResultFilter:
                     stats.index_rule_fail += 1
                     continue
 
-            display_name = cache_key if not cand.skip_tmdb else torrent_name
-            if match_media.over_edition:
-                if media_info.type != MediaType.MOVIE and media_info.get_episode_list():
+            display_name = cache_key if not cand.identity_anchored else torrent_name
+            if match_media is not None and match_media.over_edition:
+                if media_info.type != ProviderMediaType.MOVIE and media_info.get_episode_list():
                     log.info(
                         f"[ResultFilter]"
                         f"{media_info.get_title_string()}{media_info.get_season_string()} "
@@ -736,9 +1127,31 @@ class ResultFilter:
                     )
                     continue
 
+            filter_seasons = filter_args.get("season") or []
+            if (
+                2 in filter_seasons
+                and str(getattr(media_info, "begin_season", "")) == "1"
+                and self._is_second_season_title(torrent_name)
+            ):
+                # 解析器把“Edgerunners 2 / 第二季”识别成 S01，按标题标记归一到 S02
+                media_info.begin_season = 2
             sey_match = self._engine.is_torrent_match_sey(
                 media_info, filter_args.get("season"), filter_args.get("episode"), filter_args.get("year")
             )
+            if cand.identity_anchored and match_media:
+                # 锚点身份负责匹配；TMDB 只回填补充字段/结构，不参与本结果的判定
+                media_info.anchor_provider = match_media.anchor_provider
+                media_info.anchor_external_id = match_media.anchor_external_id
+                media_info.identity_id = match_media.identity_id
+                media_info.content_profile = match_media.content_profile
+                if str(getattr(match_media, "tmdb_id", "") or "").isdigit():
+                    media_info.tmdb_id = match_media.tmdb_id
+                    media_info.provider_data = match_media.provider_data
+                if not media_info.poster_path:
+                    media_info.poster_path = match_media.poster_path
+                if not media_info.backdrop_path:
+                    media_info.backdrop_path = match_media.backdrop_path
+
             if not sey_match:
                 media_type_str = media_info.type.value if media_info.type else "Unknown"
                 log.info(
@@ -755,6 +1168,13 @@ class ResultFilter:
                 stats.index_match_fail += 1
                 continue
 
+            if match_media:
+                if not media_info.title:
+                    media_info.title = match_media.title
+                if not media_info.cn_name:
+                    media_info.cn_name = match_media.cn_name
+                if not media_info.original_title:
+                    media_info.original_title = match_media.original_title
             log.info(
                 f"[ResultFilter]{display_name} {description} 识别为 {media_info.get_title_string()} "
                 f"{media_info.get_season_episode_string()} 匹配成功"
@@ -783,6 +1203,8 @@ class ResultFilter:
                 upload_volume_factor=uploadvolumefactor,
                 download_volume_factor=downloadvolumefactor,
             )
+            if match_media is not None and getattr(match_media, "series_key", None):
+                media_info.series_key = match_media.series_key
             if media_info not in ret_array:
                 stats.index_sucess += 1
                 ret_array.append(media_info)

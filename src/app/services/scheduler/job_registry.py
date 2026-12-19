@@ -1,5 +1,6 @@
 """任务注册与管理组件."""
 
+import threading
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -8,6 +9,7 @@ from apscheduler.jobstores.base import JobLookupError
 
 import log
 from app.core.exceptions import RepositoryError, ServiceError
+from app.db.engine import scheduler_engine_context
 from app.infrastructure.distributed_lock.lock_manager import get_lock_manager
 from app.services.scheduler.models import TaskConfig
 from app.utils import ExceptionUtils
@@ -18,6 +20,17 @@ class JobRegistry:
 
     def __init__(self, core):
         self._core = core
+
+    @staticmethod
+    def _dedupe_seconds(task: object) -> int:
+        """按任务周期计算去重窗口：interval 取半周期，cron 默认 60 秒。"""
+        trigger = str(getattr(task, "trigger", "interval") or "interval")
+        if trigger != "interval":
+            return 60
+        total = int(getattr(task, "hours", 0) or 0) * 3600
+        total += int(getattr(task, "minutes", 0) or 0) * 60
+        total += int(getattr(task, "seconds", 0) or 0)
+        return max(1, total // 2)
 
     @staticmethod
     def _wrap_with_lock(func, job_id: str, lock_ttl: int = 300):
@@ -32,9 +45,25 @@ class JobRegistry:
             if not acquired:
                 log.info(f"[Scheduler]任务 {job_id} 跳过执行（锁被占用）")
                 return None
+            # 后台续租：长任务超过 TTL 时锁不会失效，避免其它实例并发执行同一任务
+            stop_event = threading.Event()
+
+            def _renew():
+                interval = max(10, lock_ttl // 3)
+                while not stop_event.wait(interval):
+                    try:
+                        lock.extend(lock_ttl)
+                    except Exception as e:
+                        log.warn(f"[Scheduler]任务 {job_id} 续租锁失败: {e}")
+
+            renewer = threading.Thread(target=_renew, name=f"sched-lock-{job_id}", daemon=True)
+            renewer.start()
             try:
-                return func(*args, **kwargs)
+                # 调度任务使用独立连接池，避免与 API 请求争用同一连接池
+                with scheduler_engine_context():
+                    return func(*args, **kwargs)
             finally:
+                stop_event.set()
                 try:
                     lock.release()
                 except Exception as e:
@@ -110,7 +139,7 @@ class JobRegistry:
             log.info(f"任务已添加: {task_config.job_id} (jobstore={task_config.jobstore})")
             return job
 
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"添加任务失败: {e}")
@@ -147,7 +176,7 @@ class JobRegistry:
                 self._core._scheduler.print_jobs(jobstore=jobstore)
             else:
                 self._core._scheduler.print_jobs()
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"打印任务列表失败: {e}")
@@ -172,7 +201,7 @@ class JobRegistry:
                 self._core._scheduler.remove_all_jobs()
                 log.info("已移除所有任务")
             return True
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"移除任务失败: {e}")
@@ -195,7 +224,7 @@ class JobRegistry:
                 return self._core._scheduler.get_jobs(jobstore=jobstore)
             else:
                 return self._core._scheduler.get_jobs()
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"获取任务列表失败: {e}")
@@ -216,7 +245,7 @@ class JobRegistry:
 
         try:
             return self._core._scheduler.get_job(job_id=job_id, jobstore=jobstore)
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"获取任务 {job_id} 失败: {e}")
@@ -247,7 +276,7 @@ class JobRegistry:
         except JobLookupError:
             log.debug(f"任务 {job_id} 不存在，无需移除")
             return True
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"移除任务 {job_id} 失败: {e}")
@@ -272,7 +301,7 @@ class JobRegistry:
             job.pause()
             log.info(f"任务已暂停: {job_id}")
             return True
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"暂停任务 {job_id} 失败: {e}")
@@ -299,7 +328,7 @@ class JobRegistry:
             self._core._retry_manager._clear_retry_count(job_id)
             log.info(f"任务已恢复: {job_id}")
             return True
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"恢复任务 {job_id} 失败: {e}")
@@ -325,7 +354,7 @@ class JobRegistry:
             job.modify(**changes)
             log.info(f"任务已修改: {job_id}, 变更: {changes}")
             return True
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"修改任务 {job_id} 失败: {e}")
@@ -349,7 +378,7 @@ class JobRegistry:
 
         try:
             return self._core._scheduler.reschedule_job(job_id, jobstore=jobstore, trigger=trigger, **trigger_args)
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             log.error(f"重新调度任务 {job_id} 失败: {e}")

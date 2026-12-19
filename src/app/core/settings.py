@@ -133,6 +133,8 @@ class AppConfig(BaseModel):
     ssl_key: str = ""
     rmt_tmdbkey: str = ""
     rmt_match_mode: str = "normal"
+    # TMDB 请求速率（令牌桶，按 API Key 限流）；默认 40/m ≈ 0.67/s，兼容历史行为
+    tmdb_rate: str = "40/m"
     proxies: dict = Field(default_factory=lambda: {"https": None, "http": None})
     domain: str = ""
     user_agent: str = (
@@ -164,8 +166,8 @@ class MediaConfig(BaseModel):
     ignored_paths: str = "Specials;Extras;Bonus.*;.*Scan;Menu.*;CDs"
     ignored_files: str = "SP\\d+"
     media_default_path: str = ""
-    default_rmt_mode: str = "link"
     tmdb_language: str = "zh"
+    metadata_default_policy: str = "tmdb_primary"
     episode_mapping_enabled: bool = True
 
 
@@ -174,8 +176,6 @@ class PtConfig(BaseModel):
 
     search_auto: bool = False
     search_no_result_rss: bool = False
-    pt_check_interval: int = 3600
-    search_rss_interval: int = 6
     download_order: str = "seeder"
     ptrefresh_date_cron: str = "00:05"
     # 站点配置远程更新源（GitHub release API），留空使用内置默认地址
@@ -186,8 +186,13 @@ class SubscribeConfig(BaseModel):
     """订阅监控调度配置（ADR-007 统一配置）"""
 
     queue_interval: int = 300
-    rss_interval: int = 1800
+    rss_interval: int = 600
     search_interval: int = 6
+    batch_limit: int = 20
+    batch_workers: int = 3
+    reconcile_interval: int = 900
+    site_search_concurrency: int = 1
+    site_search_timeout: int = 60
 
 
 class SecurityConfig(BaseModel):
@@ -200,8 +205,6 @@ class LaboratoryConfig(BaseModel):
     """实验室功能配置"""
 
     search_keyword: bool = False
-    tmdb_cache_expire: bool = True
-    use_douban_titles: bool = True
     search_en_title: bool = True
     show_more_sites: bool = True
     ocr_server_host: str = ""
@@ -209,12 +212,19 @@ class LaboratoryConfig(BaseModel):
     search_multi_language: bool = True
     chrome_enabled: bool = True
     chrome_server_host: str = ""
+    # 当前 Chrome 节点真实平台：linux / macos / windows。
+    # 跨平台浏览器指纹不能直接套到另一个平台，避免 UA/WebGL/平台自相矛盾。
+    chrome_platform: str = "linux"
     # nexus-chrome 访问凭证（API Key / 管理 token）：nexus-chrome 启用
     # AUTH_PASSWORD 后必填；也可作为 FP_ADMIN_TOKEN 用于画像配置中心推送。
     chrome_admin_token: str = ""
     # 浏览器自动化默认指纹画像：用户登录同步真实浏览器指纹后写入，
     # 全局后台流程（站点定时刷新 / RSS 自动化等无用户上下文场景）使用该指纹。
+    # 已废弃：不再读取，避免全局沿用“最后提交用户画像”；改用 chrome_native_profile_id。
     chrome_fp_profile_id: str = ""
+    # 节点基线指纹画像（可选）：未配置时使用 nexus-chrome 内置默认身份。
+    # 站点 fingerprint_source=native 或后台无用户上下文流程使用该画像。
+    chrome_native_profile_id: str = ""
     # ADR-014 身份解析体系灰度开关
     identity_index: bool = False  # P1 别名索引（get_all_names 走索引）
     identity_resolver: bool = False  # P2 统一识别决策流（BatchIdentifier → IdentityResolver）
@@ -272,10 +282,29 @@ class AgentLongTermMemoryConfig(BaseModel):
     extraction: str = "on_session_end"  # on_session_end | on_turn_end | off
 
 
+class NetTestTargetConfig(BaseModel):
+    """自定义连通性测试目标."""
+
+    key: str
+    label: str = ""
+    url: str
+    category: str = "external"
+    requires_auth: bool = False
+    probe: str = "http"
+
+
+class NetTestConfig(BaseModel):
+    """网络连通性测试配置."""
+
+    extra_targets: list[NetTestTargetConfig] = Field(default_factory=list)
+
+
 class AgentMemoryConfig(BaseModel):
     """记忆配置"""
 
     max_steps: int = 8
+    # 单轮对话模型请求总预算；0 表示回退到 max_steps + 1
+    request_limit: int = 16
     short_term: AgentShortTermMemoryConfig = Field(default_factory=AgentShortTermMemoryConfig)
     long_term: AgentLongTermMemoryConfig = Field(default_factory=AgentLongTermMemoryConfig)
 
@@ -331,10 +360,33 @@ class DatabaseConfig(BaseModel):
 class RedisConfig(BaseModel):
     """Redis 缓存配置"""
 
+    enabled: bool = True
     host: str = "127.0.0.1"
     port: int = 6379
     password: str = ""
     db: int = 0
+
+
+class QueueConfig(BaseModel):
+    """任务队列配置.
+
+    backend=auto: Redis 启用时使用 Redis Streams，明确禁用时退回内存队列。
+    Redis 已启用但不可用时不会静默降级到内存。
+    """
+
+    backend: str = "auto"
+    require_aof: bool = True
+    memory_maxsize: int = 1000
+    key_prefix: str = "nexus:task"
+    lease_seconds: int = 120
+    retry_idle_ms: int = 30000
+    max_attempts: int = 5
+    dedup_ttl_seconds: int = 86400
+    task_ttl_seconds: int = 86400
+    transfer_workers: int = 2
+    sync_workers: int = 2
+    scrape_workers: int = 3
+    lifecycle_reconcile_seconds: int = 300
 
 
 class LogConfig(BaseModel):
@@ -431,6 +483,8 @@ class AppSettings(BaseSettings):
     agent: AgentConfig = Field(default_factory=AgentConfig, validate_default=True)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     redis: RedisConfig = Field(default_factory=RedisConfig)
+    queue: QueueConfig = Field(default_factory=QueueConfig)
+    nettest: NetTestConfig = Field(default_factory=NetTestConfig)
     message_governor: MessageGovernorConfig = Field(default_factory=MessageGovernorConfig)
 
     @field_validator("agent", mode="before")

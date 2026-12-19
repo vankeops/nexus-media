@@ -48,6 +48,11 @@ class IndexerHelper:
         bearer_token=None,
         chrome=None,
         browser_render=None,
+        browser_persistent=None,
+        note=None,
+        api_profile=None,
+        api_credentials=None,
+        runtime_config=None,
     ):
         if not url:
             return None
@@ -73,6 +78,11 @@ class IndexerHelper:
                     url=url,
                     chrome=chrome,
                     browser_render=browser_render,
+                    browser_persistent=browser_persistent,
+                    note=note,
+                    api_profile=api_profile,
+                    api_credentials=api_credentials,
+                    runtime_config=runtime_config,
                 )
         return None
 
@@ -99,6 +109,11 @@ class IndexerConf:
         url=None,
         chrome=None,
         browser_render=None,
+        browser_persistent=None,
+        note=None,
+        api_profile=None,
+        api_credentials=None,
+        runtime_config=None,
     ):
         if not datas:
             return
@@ -128,3 +143,8 @@ class IndexerConf:
         self.bearer_token = bearer_token
         self.chrome = bool(chrome) if chrome is not None else False
         self.browser_render = bool(browser_render) if browser_render is not None else False
+        self.browser_persistent = bool(browser_persistent) if browser_persistent is not None else False
+        self.note = note or {}
+        self.api_profile = api_profile or ""
+        self.api_credentials = api_credentials or {}
+        self.runtime_config = runtime_config or {}

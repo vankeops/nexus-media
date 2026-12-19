@@ -9,6 +9,7 @@
 import log
 from app.db.repositories.indexer_site_config_repo_adapter import IndexerSiteConfigRepositoryAdapter
 from app.db.repositories.site_repo_adapter import SiteRepositoryAdapter
+from app.domain.browser_identity import FingerprintPolicy
 from app.domain.entities.site import SiteEntity
 from app.domain.enums import SiteUseType
 from app.domain.interfaces.site_repo import ISiteRepository
@@ -57,8 +58,9 @@ class SiteCache:
         self._signin_sites = []
 
         entities = self._repo.list_all()
+        credentials_map = self._repo.get_site_api_credentials_map()
         for entity in entities:
-            site_info = self._build_site_info(entity)
+            site_info = self._build_site_info(entity, credentials_map.get(entity.id) or {})
             sid = site_info["id"]
             self._site_by_ids[sid] = site_info
             # 统一标识索引：配置 id 与站点名均可解析到同一 site_info
@@ -89,12 +91,21 @@ class SiteCache:
     def _sync_indexer_site_config(self) -> None:
         """将 builtin 站点名同步到 INDEXER_SITE_CONFIG；已存在行保留 enabled/download_setting。"""
         try:
+            existing = {
+                str(row.site_name).strip().casefold()
+                for row in self._indexer_site_config_repo.list_all()
+                if str(row.site_name or "").strip()
+            }
             for site_info in self._site_by_ids.values():
+                site_name = str(site_info.get("name") or "").strip()
+                if not site_name or site_name.casefold() in existing:
+                    continue
                 self._indexer_site_config_repo.upsert_site(
-                    site_name=site_info["name"],
+                    site_name=site_name,
                     source="builtin",
                     enabled=True,
                 )
+                existing.add(site_name.casefold())
         except Exception as e:
             log.error(f"[SiteCache]同步索引器站点配置失败: {e!s}")
 
@@ -130,9 +141,12 @@ class SiteCache:
         """外部触发缓存重建（SiteService 写操作后调用）."""
         self._refresh()
 
-    def _build_site_info(self, entity) -> dict:
+    def _build_site_info(self, entity, api_credentials: dict | None = None) -> dict:
         """将 SiteEntity 转换为与旧 Sites 兼容的 dict 格式."""
         note = entity.note or {}
+        fingerprint_policy = FingerprintPolicy.from_site_info(note)
+        # 新表优先；NOTE 仅作为旧数据兼容回退
+        api_credentials = api_credentials or note.get("api_credentials") or {}
         site_rssurl = entity.rss_url
         site_signurl = entity.sign_url
         site_cookie = entity.cookie
@@ -184,6 +198,8 @@ class SiteCache:
             "api_key": entity.api_key,
             "bearer_token": entity.bearer_token,
             "api_key_header": api_key_header,
+            "api_profile": note.get("api_profile"),
+            "api_credentials": api_credentials,
             "headers": entity.headers or site_headers,
             "rule": note.get("rule"),
             "download_setting": note.get("download_setting"),
@@ -195,6 +211,10 @@ class SiteCache:
             "parse": bool(note.get("parse")),
             "unread_msg_notify": bool(note.get("message")),
             "chrome": bool(note.get("chrome")),
+            "fingerprint_source": fingerprint_policy.source,
+            "fingerprint_profile_id": fingerprint_policy.profile_id,
+            "fingerprint_allow_simulated": fingerprint_policy.allow_simulated,
+            "fingerprint_on_incompatible": fingerprint_policy.on_incompatible,
             "browser_persistent": bool(note.get("browser_persistent")),
             "proxy": bool(note.get("proxy")),
             "subtitle": bool(note.get("subtitle")),
@@ -207,8 +227,12 @@ class SiteCache:
             "note": note,
         }
 
-        # 注册到限流服务
+        # 注册到限流服务：API 搜索拿到的是站点定义 id（如 mteam），
+        # 与 DB 数字 id 不同，必须同时注册别名，否则站点限流不会生效。
         self._rate_limiter.register_site(str(entity.id), note)
+        definition = self._site_engine.get_by_name(entity.name) or self._site_engine.get_by_url(strict_url or "")
+        if definition is not None:
+            self._rate_limiter.register_site(str(definition.id), note)
 
         return site_info
 

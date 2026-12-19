@@ -3,11 +3,12 @@
 定义Downloader、DownloadHistory、DownloadSetting的领域模型
 """
 
-import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from app.domain.mediatypes import MediaType
+from app.domain.media_ref import canonical_metadata_ref, is_tmdb_media
+from app.domain.media_types import ProviderMediaType
+from app.domain.season import episode_number, parse_episode_numbers, season_number
 from app.utils.json_utils import JsonUtils
 
 
@@ -120,34 +121,40 @@ class DownloadHistoryEntity:
     download_id: str
     save_path: str
     date: str
+    state: str = ""
+    user_id: int | None = None
+    identity_id: str | None = None
+    anchor_provider: str | None = None
+    anchor_external_id: str | None = None
+    content_profile: str | None = None
+    season_number: int | None = None
+    episode_number: int | None = None
+    episode_end: int | None = None
 
     @property
     def is_movie(self) -> bool:
-        return self.media_type == MediaType.MOVIE.value
+        return self.media_type == ProviderMediaType.MOVIE.value
 
     @property
     def is_tv(self) -> bool:
-        return self.media_type == MediaType.TV.value
+        return self.media_type == ProviderMediaType.SERIES.value
 
     @property
     def is_anime(self) -> bool:
-        return self.media_type == MediaType.ANIME.value
+        return self.media_type == ProviderMediaType.ANIME.value
 
     @property
     def parsed_season(self) -> int | None:
-        """从 season_episode 解析季号，如 S01 -> 1"""
-        if not self.season_episode:
-            return None
-        m = re.search(r"S(\d+)", self.season_episode, re.IGNORECASE)
-        return int(m.group(1)) if m else None
+        """优先使用数值列；仅旧数据回落到显示字符串解析."""
+        return self.season_number if self.season_number is not None else season_number(self.season_episode)
 
     @property
     def parsed_episodes(self) -> list[int]:
-        """从 season_episode 解析集号列表，如 S01E01 -> [1], S01E01-E02 -> [1, 2]"""
-        if not self.season_episode:
-            return []
-        matches = re.findall(r"E(\d+)", self.season_episode, re.IGNORECASE)
-        return [int(m) for m in matches]
+        """优先使用数值列；仅旧数据回落到显示字符串解析."""
+        if self.episode_number is None:
+            return parse_episode_numbers(self.season_episode)
+        end = self.episode_end or self.episode_number
+        return list(range(self.episode_number, end + 1))
 
     @classmethod
     def from_orm(cls, orm_model) -> Optional["DownloadHistoryEntity"]:
@@ -172,6 +179,15 @@ class DownloadHistoryEntity:
             download_id=orm_model.DOWNLOAD_ID or "",
             save_path=orm_model.SAVE_PATH or "",
             date=orm_model.DATE or "",
+            state=getattr(orm_model, "STATE", None) or "",
+            user_id=getattr(orm_model, "USER_ID", None),
+            identity_id=getattr(orm_model, "IDENTITY_ID", None),
+            anchor_provider=getattr(orm_model, "ANCHOR_PROVIDER", None),
+            anchor_external_id=getattr(orm_model, "ANCHOR_EXTERNAL_ID", None),
+            content_profile=getattr(orm_model, "CONTENT_PROFILE", None),
+            season_number=getattr(orm_model, "SEASON_NUMBER", None) or season_number(orm_model.SE),
+            episode_number=getattr(orm_model, "EPISODE_NUMBER", None) or episode_number(orm_model.SE),
+            episode_end=getattr(orm_model, "EPISODE_END", None),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -181,8 +197,12 @@ class DownloadHistoryEntity:
             "title": self.title,
             "year": self.year,
             "type": self.media_type,
-            "tmdbid": self.tmdb_id,
+            "tmdbid": self.tmdb_id if is_tmdb_media(self) else "",
+            "metadata_ref": canonical_metadata_ref(self),
             "se": self.season_episode,
+            "season_number": self.season_number,
+            "episode_number": self.episode_number,
+            "episode_end": self.episode_end,
             "vote": self.vote,
             "poster": self.poster,
             "overview": self.overview,
@@ -194,6 +214,10 @@ class DownloadHistoryEntity:
             "download_id": self.download_id,
             "save_path": self.save_path,
             "date": self.date,
+            "identity_id": self.identity_id,
+            "anchor_provider": self.anchor_provider,
+            "anchor_external_id": self.anchor_external_id,
+            "content_profile": self.content_profile,
         }
 
 

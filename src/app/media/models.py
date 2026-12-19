@@ -1,17 +1,21 @@
-from typing import Any
+from typing import Any, get_args, get_origin
 
 import cn2an
 import regex as re
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import log
 from app.core.constants import ANIME_GENREIDS
 from app.db.repositories.category_repo_adapter import CategoryConfigRepositoryAdapter
-from app.domain.mediatypes import MediaType
+from app.domain.media_ref import MediaRef
+from app.domain.media_types import ProviderMediaType, media_type_registry
+from app.domain.parsed_torrent import ParsedTorrent
 from app.infrastructure.image_proxy import ImageProxy
-from app.media.category_matcher import get_category
 from app.media.image_resolver import MediaImageResolver
+from app.media.message_image_policy import transform_message_image
 from app.utils import StringUtils
+
+from .category_matcher import get_category
 
 
 class MediaInfo(BaseModel):
@@ -19,16 +23,71 @@ class MediaInfo(BaseModel):
 
     model_config = {"extra": "allow"}
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_scalar_fields(cls, data):
+        """统一在模型边界归一标量类型，避免不同生产者/历史队列 payload 类型漂移."""
+        if not isinstance(data, dict):
+            return data
+        for name, field in cls.model_fields.items():
+            if name not in data:
+                continue
+            value = data[name]
+            annotation = field.annotation
+            origin = get_origin(annotation)
+            args = get_args(annotation)
+            optional_str = str in args
+            optional_int = int in args
+            nullable = type(None) in args
+            if origin is None:
+                optional_str = annotation is str
+                optional_int = annotation is int
+                nullable = False
+            # int | str 是双形态字段，保留生产者给定的原始类型；None 归一为空值。
+            if optional_str and optional_int:
+                if value is None:
+                    data[name] = 0
+                continue
+            if optional_str and value is not None and not isinstance(value, str):
+                if isinstance(value, (bool, float, int)):
+                    data[name] = str(value)
+            elif optional_int:
+                if value == "":
+                    data[name] = 0
+                elif value is None:
+                    # Optional[int] 的 None 是有效值，不能降级成 0。
+                    if not nullable:
+                        data[name] = 0
+                elif isinstance(value, str):
+                    try:
+                        data[name] = int(value)
+                    except ValueError:
+                        data[name] = 0
+        return data
+
+    # 单条种子的解析结果；与可缓存的作品身份分离
+    parsed_seed: ParsedTorrent | None = Field(default=None, exclude=True)
+
     # ---- 识别相关 ----
     fileflag: bool = False
     org_string: str | None = None
     rev_string: str | None = None
     subtitle: str | None = None
-    type: MediaType | None = None
+    type: ProviderMediaType | None = None
+    media_type_key: str | None = None
+    media_kind: str | None = None
+    content_profile: str = "default"
+    anchor_provider: str | None = None
+    anchor_external_id: str | None = None
+    identity_id: str | None = None
+    series_key: str | None = None
+    provider: str | None = None
+    metadata_ref: str | None = None
 
     # ---- 名称 ----
     cn_name: str | None = None
     en_name: str | None = None
+    aliases: list[str] = Field(default_factory=list)
     _name: str | None = None
 
     # ---- 解析器内部属性 ----
@@ -78,6 +137,8 @@ class MediaInfo(BaseModel):
     original_language: str | None = None
     original_title: str | None = None
     release_date: str | None = None
+    # 通用题材（TMDB/豆瓣/插件统一），用于电影/电视剧/动漫分类持久化
+    genres: list[str] = Field(default_factory=list)
     networks: list[str] | None = None
     runtime: int = 0
     year: str | None = None
@@ -92,8 +153,8 @@ class MediaInfo(BaseModel):
     vote_average: float = 0.0
     overview: str | None = None
 
-    # ---- TMDB 完整信息 ----
-    tmdb_info: dict[str, Any] = Field(default_factory=dict)
+    # ---- 当前 provider 的完整原始信息（中性字段） ----
+    provider_data: dict[str, Any] = Field(default_factory=dict)
 
     # ---- 识别置信度（ADR-014 透传，0.0-1.0；未识别/旧路径默认 0） ----
     confidence: float = 0.0
@@ -148,33 +209,35 @@ class MediaInfo(BaseModel):
         return ""
 
     def get_season_string(self) -> str:
+        if self.type == ProviderMediaType.MOVIE:
+            return ""
         if self.begin_season is not None:
             b = self.begin_season
             e = self.end_season
             if e is None or (isinstance(b, int) and isinstance(e, int) and e == b):
                 return "S{}".format(str(b).rjust(2, "0"))
             return "S{}-S{}".format(str(b).rjust(2, "0"), str(e).rjust(2, "0"))
-        if self.type == MediaType.MOVIE:
+        if self.type == ProviderMediaType.MOVIE:
             return ""
         return "S01"
 
     def get_season_item(self) -> str:
         if self.begin_season is not None:
             return "S{}".format(str(self.begin_season).rjust(2, "0"))
-        if self.type == MediaType.MOVIE:
+        if self.type == ProviderMediaType.MOVIE:
             return ""
         return "S01"
 
     def get_season_seq(self) -> str:
         if self.begin_season is not None:
             return str(self.begin_season)
-        if self.type == MediaType.MOVIE:
+        if self.type == ProviderMediaType.MOVIE:
             return ""
         return "1"
 
     def get_season_list(self) -> list:
         if self.begin_season is None:
-            if self.type == MediaType.MOVIE:
+            if self.type == ProviderMediaType.MOVIE:
                 return []
             return [1]
         if self.end_season is not None:
@@ -209,18 +272,38 @@ class MediaInfo(BaseModel):
             self.begin_episode = int(ep)
             self.end_episode = None
 
+    def get_episode_bit(self) -> int:
+        """集号补齐位数：单季超过 99 集时用 3 位，否则 2 位，避免 2/3 位混排导致排序错乱。"""
+        candidates = [
+            num for num in (self.begin_episode, self.end_episode, self.total_episodes) if isinstance(num, int)
+        ]
+        candidates.append(self._get_tmdb_season_episode_count())
+        return 3 if max(candidates) > 99 else 2
+
+    def _get_tmdb_season_episode_count(self) -> int:
+        """从 TMDB 详情读取当前季集数，缺失时返回 0。"""
+        seasons = self.provider_data.get("seasons") if isinstance(self.provider_data, dict) else None
+        if not seasons or self.begin_season is None:
+            return 0
+        for season in seasons:
+            if isinstance(season, dict) and season.get("season_number") == self.begin_season:
+                return int(season.get("episode_count") or 0)
+        return 0
+
     def get_episode_string(self) -> str:
         if self.begin_episode is not None:
+            bit = self.get_episode_bit()
             b = self.begin_episode
             e = self.end_episode
             if e is None or (isinstance(b, int) and isinstance(e, int) and e == b):
-                return "E{}".format(str(b).rjust(2, "0"))
-            return "E{}-E{}".format(str(b).rjust(2, "0"), str(e).rjust(2, "0"))
+                return "E{}".format(str(b).rjust(bit, "0"))
+            return "E{}-E{}".format(str(b).rjust(bit, "0"), str(e).rjust(bit, "0"))
         return ""
 
     def get_episode_items(self) -> str:
         """返回集的并列表达方式，用于支持单文件多集"""
-        return "E{}".format("E".join(str(episode).rjust(2, "0") for episode in self.get_episode_list()))
+        bit = self.get_episode_bit()
+        return "E{}".format("E".join(str(episode).rjust(bit, "0") for episode in self.get_episode_list()))
 
     def get_episode_list(self) -> list:
         if self.begin_episode is None:
@@ -233,16 +316,19 @@ class MediaInfo(BaseModel):
         episodes = self.get_episode_list()
         if not episodes:
             return ""
+        # 单季不超过 99 集时保持原有不补零输出；超过 99 集统一补足 3 位
+        bit = self.get_episode_bit()
+        pad = bit if bit > 2 else 0
         if len(episodes) == 1:
-            return str(episodes[0])
-        return f"{episodes[0]}-{episodes[-1]}"
+            return str(episodes[0]).rjust(pad, "0")
+        return f"{str(episodes[0]).rjust(pad, '0')}-{str(episodes[-1]).rjust(pad, '0')}"
 
     def get_episode_seq(self) -> str:
         """兼容旧接口 — 同 get_episode_seqs"""
         return self.get_episode_seqs()
 
     def get_season_episode_string(self) -> str:
-        if self.type == MediaType.MOVIE:
+        if self.type == ProviderMediaType.MOVIE:
             return ""
         season = self.get_season_string()
         episode = self.get_episode_string()
@@ -295,7 +381,7 @@ class MediaInfo(BaseModel):
         return ""
 
     def get_type_string(self) -> str:
-        return f"类型：{self.type.value}" if self.type else ""
+        return f"类型：{self.type.display_name}" if self.type else ""
 
     def get_overview_string(self, max_len: int = 140) -> str:
         if not hasattr(self, "overview"):
@@ -438,40 +524,50 @@ class MediaInfo(BaseModel):
         if save_path:
             self.save_path = save_path
 
-    def set_tmdb_info(self, info):
+    def set_provider_data(self, info):
         if not info:
             return
         adapter = CategoryConfigRepositoryAdapter()
         entities = adapter.get_all()
-        rule_map: dict[str, dict[str, dict[str, str]]] = {"movie": {}, "tv": {}, "anime": {}}
+        rule_map: dict[str, dict[str, Any]] = {"movie": {}, "tv": {}, "anime": {}}
         for ent in entities:
             mt = ent.media_type
-            if mt in rule_map:
-                rule_map[mt][ent.name] = ent.rules if not ent.is_default else {}
+            if mt in rule_map and bool(getattr(ent, "enabled", True)):
+                effective = ent.rules if not ent.is_default else {}
+                if not effective:
+                    log.debug(f"[MediaInfo]分类『{ent.name}』({mt}) 无有效规则，将作为兜底")
+                rule_map[mt][ent.name] = effective
 
         media_type = info.get("media_type")
-        if media_type is not None and not isinstance(media_type, MediaType):
+        if media_type is not None and not isinstance(media_type, ProviderMediaType):
             # 兼容字符串（"tv"/"movie"）：否则会被直接赋值为字符串并跳过动漫判定
-            parsed_media_type = MediaType.from_string(str(media_type))
-            if parsed_media_type != MediaType.UNKNOWN:
+            parsed_media_type = ProviderMediaType.from_value(str(media_type))
+            if parsed_media_type != ProviderMediaType.UNKNOWN:
                 media_type = parsed_media_type
-        if media_type == MediaType.TV:
+        raw_genres = info.get("genres") or []
+        # TMDB 返回 [{"id","name"}]，多元数据 provider 常返回 ["动画", ...]。
+        self.genres = []
+        for genre in raw_genres:
+            value = genre.get("name") or genre.get("id") if hasattr(genre, "get") else genre
+            if value not in (None, ""):
+                self.genres.append(str(value))
+        if media_type == ProviderMediaType.SERIES:
             genre_ids = info.get("genre_ids") or []
             # TMDB detail 返回 genres（数组）而非 genre_ids，需兼容提取
             if not genre_ids:
-                genre_ids = [g.get("id") for g in (info.get("genres") or []) if g.get("id")]
+                genre_ids = [g.get("id") for g in (info.get("genres") or []) if hasattr(g, "get") and g.get("id")]
             if isinstance(genre_ids, list):
                 genre_ids = [str(val).upper() for val in genre_ids]
             else:
                 genre_ids = [str(genre_ids).upper()]
             if set(genre_ids).intersection(set(ANIME_GENREIDS)):
-                self.type = MediaType.ANIME
+                self.type = ProviderMediaType.ANIME
             elif genre_ids:
-                self.type = MediaType.TV
-            elif self.type not in (MediaType.ANIME, MediaType.TV):
+                self.type = ProviderMediaType.SERIES
+            elif self.type not in (ProviderMediaType.ANIME, ProviderMediaType.SERIES):
                 # 无类型信息时保留已推断的结果（站点分类/文件名），
                 # 避免把 ANIME 误降级为 TV 而入错媒体库目录
-                self.type = MediaType.TV
+                self.type = ProviderMediaType.SERIES
         elif media_type:
             self.type = media_type
         else:
@@ -482,24 +578,24 @@ class MediaInfo(BaseModel):
         if info.get("external_ids"):
             self.tvdb_id = info.get("external_ids", {}).get("tvdb_id", 0)
             self.imdb_id = info.get("external_ids", {}).get("imdb_id", "")
-        self.tmdb_info = info
+        self.provider_data = info
         self.vote_average = round(float(info.get("vote_average")), 1) if info.get("vote_average") else 0
         self.overview = info.get("overview")
         self.original_language = info.get("original_language")
         self.networks = [network.get("name") for network in info.get("networks") or []]
-        if self.type == MediaType.MOVIE:
+        if self.type == ProviderMediaType.MOVIE:
             tmdb_year = info.get("release_date", "")[:4] if info.get("release_date") else ""
             if self.year and tmdb_year and str(self.year) != str(tmdb_year):
                 log.debug(f"[MediaInfo]TMDB年份不匹配: 种子={self.year}, TMDB={tmdb_year}, 保留种子元数据")
                 tmdb_year = ""  # 年份冲突时不覆盖
-        elif self.type != MediaType.MOVIE and self.year and info:
+        elif self.type != ProviderMediaType.MOVIE and self.year and info:
             tmdb_year = info.get("first_air_date", "")[:4] if info.get("first_air_date") else ""
             if tmdb_year.isdigit() and self.year.isdigit() and abs(int(self.year) - int(tmdb_year)) > 5:
                 self.tmdb_id = None  # type: ignore[reportAttributeAccessIssue]
-                self.tmdb_info = None  # type: ignore[reportAttributeAccessIssue]
+                self.provider_data = {}
                 return
 
-        if media_type == MediaType.MOVIE:
+        if media_type == ProviderMediaType.MOVIE:
             self.title = info.get("title")
             self.original_title = info.get("original_title")
             self.runtime = info.get("runtime")
@@ -521,7 +617,11 @@ class MediaInfo(BaseModel):
                         break
             if self.release_date:
                 self.year = self.release_date[0:4]
-            self.category = get_category(rule_map.get("movie"), info)
+            self.category = get_category(rule_map.get("movie"), info, ProviderMediaType.MOVIE.value)
+            log.debug(
+                f"[MediaInfo]电影分类匹配: title={self.title!r} lang={info.get('original_language')} "
+                f"origin={info.get('origin_country')} genre={info.get('genre_ids')} -> {self.category!r}"
+            )
             self.poster_path = ImageProxy.get_tmdbimage_url(info.get("poster_path")) if info.get("poster_path") else ""
             self.backdrop_path = (
                 ImageProxy.get_tmdbimage_url(info.get("backdrop_path")) if info.get("backdrop_path") else ""
@@ -553,12 +653,16 @@ class MediaInfo(BaseModel):
                         break
             if self.release_date:
                 self.year = self.release_date[0:4]
-            if self.type == MediaType.MOVIE:
-                self.category = get_category(rule_map.get("movie"), info)
-            elif self.type == MediaType.TV:
-                self.category = get_category(rule_map.get("tv"), info)
+            if self.type == ProviderMediaType.MOVIE:
+                self.category = get_category(rule_map.get("movie"), info, ProviderMediaType.MOVIE.value)
+                log.debug(
+                    f"[MediaInfo]电影分类匹配: title={self.title!r} lang={info.get('original_language')} "
+                    f"origin={info.get('origin_country')} genre={info.get('genre_ids')} -> {self.category!r}"
+                )
+            elif self.type == ProviderMediaType.SERIES:
+                self.category = get_category(rule_map.get("tv"), info, ProviderMediaType.SERIES.value)
             else:
-                self.category = get_category(rule_map.get("anime"), info)
+                self.category = get_category(rule_map.get("anime"), info, ProviderMediaType.ANIME.value)
             self.poster_path = (
                 ImageProxy.get_tmdbimage_url(info.get("poster_path"), size="medium") if info.get("poster_path") else ""
             )
@@ -568,16 +672,68 @@ class MediaInfo(BaseModel):
                 else ""
             )
 
-    def get_detail_url(self) -> str:
-        if self.tmdb_id:
-            if str(self.tmdb_id).startswith("DB:"):
-                return "https://movie.douban.com/subject/{}".format(str(self.tmdb_id).replace("DB:", ""))
-            if self.type == MediaType.MOVIE:
-                return f"https://www.themoviedb.org/movie/{self.tmdb_id}"
-            return f"https://www.themoviedb.org/tv/{self.tmdb_id}"
+    def get_media_ref(self) -> MediaRef | None:
+        provider = str(getattr(self, "anchor_provider", "") or "")
+        external = str(getattr(self, "anchor_external_id", "") or "")
+        if provider and external:
+            return MediaRef(provider=provider, external_id=external, media_type=self.type)
+        raw = str(self.tmdb_id or "").strip()
+        upper = raw.upper()
+        if upper.startswith("DB:") and raw[3:]:
+            return MediaRef(provider="douban", external_id=raw[3:], media_type=self.type)
+        if upper.startswith("BG:") and raw[3:]:
+            return MediaRef(provider="bangumi", external_id=raw[3:], media_type=self.type)
+        if upper.startswith("TMDB:") and raw[5:]:
+            return MediaRef(provider="tmdb", external_id=raw[5:], media_type=self.type)
+        if raw.isdigit():
+            return MediaRef(provider="tmdb", external_id=raw, media_type=self.type)
         if self.douban_id:
-            return f"https://movie.douban.com/subject/{self.douban_id}"
+            return MediaRef(provider="douban", external_id=str(self.douban_id), media_type=self.type)
+        return None
+
+    def get_detail_url(self, provider: str | None = None) -> str:
+        """返回详情页；默认跟随统一锚点，而不是无条件跳 TMDB."""
+        ref = self.get_media_ref()
+        target = (provider or self.anchor_provider or (ref.provider if ref else "")).strip().lower()
+        if target == "douban":
+            douban_id = self.douban_id or (ref.external_id if ref and ref.provider == "douban" else "")
+            return f"https://movie.douban.com/subject/{douban_id}" if douban_id else ""
+        if target == "tmdb":
+            raw_id = str(self.tmdb_id or "")
+            if ref and ref.provider == "tmdb":
+                raw_id = str(ref.external_id or "")
+            if not raw_id.isdigit():
+                return ""
+            base = "movie" if self.type == ProviderMediaType.MOVIE else "tv"
+            return f"https://www.themoviedb.org/{base}/{raw_id}"
+        if target == "bangumi":
+            external = self.anchor_external_id or (ref.external_id if ref and ref.provider == "bangumi" else "")
+            return f"https://bgm.tv/subject/{external}" if external else ""
         return ""
+
+    def get_detail_links(self) -> list[dict[str, str]]:
+        """按统一 refs 返回可用详情链接，供前端并列展示."""
+        links: list[dict[str, str]] = []
+        seen: set[str] = set()
+        labels = {"douban": "豆瓣", "tmdb": "TMDB", "bangumi": "Bangumi"}
+        candidates = [
+            self.get_media_ref(),
+            MediaRef(provider="tmdb", external_id=str(self.tmdb_id), media_type=self.type)
+            if str(self.tmdb_id or "").isdigit()
+            else None,
+            MediaRef(provider="douban", external_id=str(self.douban_id), media_type=self.type)
+            if self.douban_id
+            else None,
+        ]
+        for ref in candidates:
+            if ref is None or ref.provider in seen:
+                continue
+            url = self.get_detail_url(ref.provider)
+            if not url:
+                continue
+            seen.add(ref.provider)
+            links.append({"provider": ref.provider, "label": labels.get(ref.provider, ref.provider), "url": url})
+        return links
 
     def get_douban_detail_url(self) -> str:
         if self.douban_id:
@@ -588,12 +744,25 @@ class MediaInfo(BaseModel):
         return MediaImageResolver.get_backdrop_image(self, default=default, original=original)
 
     def get_message_image(self):
-        return MediaImageResolver.get_message_image(self)
+        image = MediaImageResolver.get_message_image(self)
+        return transform_message_image(
+            str(getattr(self, "content_profile", "") or ""),
+            str(image or ""),
+        )
+
+    def get_message_poster_image(self, original=False):
+        """通知里的副图也走消息策略，不能复用页面海报转换结果."""
+        image = MediaImageResolver.get_poster_image(self, original=original)
+        return transform_message_image(
+            str(getattr(self, "content_profile", "") or ""),
+            str(image or ""),
+        )
 
     def get_poster_image(self, original=False):
         return MediaImageResolver.get_poster_image(self, original=original)
 
     def to_dict(self) -> dict:
+        resolved_type = media_type_registry.resolve_for(self.media_type_key or self.type, self.content_profile)
         return {
             "id": self.tmdb_id,
             "orgid": self.tmdb_id,
@@ -601,6 +770,9 @@ class MediaInfo(BaseModel):
             "year": self.year,
             "type": self.type.value if self.type else "",
             "media_type": self.type.value if self.type else "",
+            "media_type_key": self.media_type_key or (resolved_type.key if resolved_type.key != "unknown" else None),
+            "media_kind": self.media_kind or resolved_type.kind.value,
+            "media_type_name": resolved_type.display_name,
             "vote": self.vote_average,
             "image": self.poster_path,
             "imdb_id": self.imdb_id,
@@ -631,6 +803,14 @@ class MediaInfo(BaseModel):
             "audio_encode": self.audio_encode,
             "category": self.category,
             "douban_id": self.douban_id,
+            "anchor_provider": self.anchor_provider,
+            "links": self.get_detail_links(),
+            "anchor_external_id": self.anchor_external_id,
+            "content_profile": self.content_profile,
+            "provider": self.provider,
+            "metadata_ref": self.metadata_ref,
+            "identity_id": self.identity_id,
+            "series_key": self.series_key,
             "keyword": self.keyword,
             "original_language": self.original_language,
             "original_title": self.original_title,
@@ -681,6 +861,9 @@ class MediaInfo(BaseModel):
             audio_encode=parsed.audio_encode,
             resource_team=parsed.resource_team,
             type=parsed.type,
+            content_profile=getattr(parsed, "content_profile", "default"),
+            anchor_provider=getattr(parsed, "anchor_provider", None),
+            anchor_external_id=getattr(parsed, "anchor_external_id", None),
         )
 
     def init_subtitle(self, title_text):
@@ -726,7 +909,7 @@ class MediaInfo(BaseModel):
             ):
                 self.end_season = end_season
                 self.total_seasons = (self.end_season - self.begin_season) + 1
-            self.type = MediaType.TV
+            self.type = ProviderMediaType.SERIES
         # 第x集
         episode_str = re.search(subtitle_episode_re, title_text, re.IGNORECASE)
         if episode_str:
@@ -755,7 +938,7 @@ class MediaInfo(BaseModel):
             ):
                 self.end_episode = end_episode
                 self.total_episodes = (self.end_episode - self.begin_episode) + 1
-            self.type = MediaType.TV
+            self.type = ProviderMediaType.SERIES
         # x集全
         episode_all_str = re.search(subtitle_episode_all_re, title_text, re.IGNORECASE)
         if episode_all_str:
@@ -767,7 +950,7 @@ class MediaInfo(BaseModel):
                     return
                 self.begin_episode = None
                 self.end_episode = None
-                self.type = MediaType.TV
+                self.type = ProviderMediaType.SERIES
         # 全x季 x季全
         season_all_str = re.search(subtitle_season_all_re, title_text, re.IGNORECASE)
         if season_all_str:
@@ -779,4 +962,4 @@ class MediaInfo(BaseModel):
                     return
                 self.begin_season = 1
                 self.end_season = self.total_seasons
-                self.type = MediaType.TV
+                self.type = ProviderMediaType.SERIES

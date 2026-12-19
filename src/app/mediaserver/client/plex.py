@@ -3,13 +3,16 @@ from functools import lru_cache
 from typing import Any
 from urllib.parse import quote, quote_plus
 
+# Python 3.15+ 延迟加载可选 Plex SDK；旧版本忽略。
+__lazy_modules__ = {"plexapi", "plexapi.media", "plexapi.myplex", "plexapi.server"}
+
 from plexapi import media
 from plexapi.myplex import MyPlexAccount
 from plexapi.server import PlexServer
 
 import log
 from app.core.exceptions import InfrastructureError, MediaServerError, NetworkError
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.mediaserver.client._base import _IMediaClient
 from app.mediaserver.schema import ConfigField, MediaServerConfigSchema
 from app.utils import ExceptionUtils
@@ -114,7 +117,7 @@ class Plex(_IMediaClient):
             if self._host and self._token:
                 try:
                     self._plex = PlexServer(self._host, self._token)
-                except (InfrastructureError, NetworkError, MediaServerError):
+                except InfrastructureError, NetworkError, MediaServerError:
                     raise
                 except Exception as e:  # type: ignore[unreachable]
                     ExceptionUtils.exception_traceback(e)
@@ -123,7 +126,7 @@ class Plex(_IMediaClient):
             elif self._username and self._password and self._servername:
                 try:
                     self._plex = MyPlexAccount(self._username, self._password).resource(self._servername).connect()
-                except (InfrastructureError, NetworkError, MediaServerError):
+                except InfrastructureError, NetworkError, MediaServerError:
                     raise
                 except Exception as e:  # type: ignore[unreachable]
                     ExceptionUtils.exception_traceback(e)
@@ -181,7 +184,7 @@ class Plex(_IMediaClient):
                     event_date = his.lastViewedAt.strftime("%Y-%m-%d %H:%M:%S")
                     activity = {"type": event_type, "event": event_str, "date": event_date}
                     ret_array.append(activity)
-        except (InfrastructureError, NetworkError, MediaServerError):
+        except InfrastructureError, NetworkError, MediaServerError:
             raise
         except Exception as e:  # type: ignore[unreachable]
             ExceptionUtils.exception_traceback(e)
@@ -301,7 +304,7 @@ class Plex(_IMediaClient):
                 if image is not None and hasattr(image, "key") and image.key.startswith("http"):
                     return image.key
             return None
-        except (InfrastructureError, NetworkError, MediaServerError):
+        except InfrastructureError, NetworkError, MediaServerError:
             raise
         except Exception as e:  # type: ignore[unreachable]
             ExceptionUtils.exception_traceback(e)
@@ -325,7 +328,7 @@ class Plex(_IMediaClient):
             for image in images:
                 if image is not None and hasattr(image, "key") and image.key.startswith("http"):
                     return image.key
-        except (InfrastructureError, NetworkError, MediaServerError):
+        except InfrastructureError, NetworkError, MediaServerError:
             raise
         except Exception as e:  # type: ignore[unreachable]
             ExceptionUtils.exception_traceback(e)
@@ -339,6 +342,13 @@ class Plex(_IMediaClient):
         :param remote: 是否远程使用
         """
         return None
+
+    def refresh_library(self, library_id):
+        """按 Plex section 刷新媒体库。"""
+        if not self._plex:
+            return False
+        self._plex.query(f"/library/sections/{library_id}/refresh")
+        return True
 
     def refresh_root_library(self) -> bool:
         """
@@ -359,31 +369,36 @@ class Plex(_IMediaClient):
         if not self._libraries:
             try:
                 self._libraries = self._plex.library.sections()
-            except (InfrastructureError, NetworkError, MediaServerError):
+            except InfrastructureError, NetworkError, MediaServerError:
                 raise
             except Exception as err:  # type: ignore[unreachable]
                 ExceptionUtils.exception_traceback(err)
         result_dict = {}
         for item in items:
-            file_path = item.get("file_path")
-            lib_key, path = self.__find_librarie(file_path, self._libraries)
+            file_path = item.get("file_path") or item.get("target_path")
+            if item.get("library_id"):
+                lib_key = str(item["library_id"])
+                path = os.path.dirname(file_path) if file_path else ""
+            else:
+                lib_key, path = self.__find_librarie(file_path, self._libraries)
             # 如果存在同一剧集的多集,key(path)相同会合并
             result_dict[path] = lib_key
-        if "" in result_dict:
-            # 如果有匹配失败的,刷新整个库
-            self._plex.library.update()
-        else:
-            # 否则一个一个刷新
-            for path, lib_key in result_dict.items():
-                log.info(f"[{self.client_name}]刷新媒体库：{lib_key} : {path}")
+        for path, lib_key in result_dict.items():
+            if not lib_key:
+                self._plex.library.update()
+                return
+            log.info(f"[{self.client_name}]刷新媒体库：{lib_key} : {path}")
+            if path:
                 self._plex.query(f"/library/sections/{lib_key}/refresh?path={quote_plus(path)}")
+            else:
+                self.refresh_library(lib_key)
 
     @staticmethod
     def __find_librarie(path, libraries):
         """
         判断这个path属于哪个媒体库
         多个媒体库配置的目录不应有重复和嵌套,
-        使用os.path.commonprefix([path, location]) == location应该没问题
+        使用 os.path.commonpath([path, location]) == location 判断媒体库归属
         """
         if path is None:
             return "", ""
@@ -393,9 +408,13 @@ class Plex(_IMediaClient):
             for lib in libraries:
                 if hasattr(lib, "locations") and lib.locations:
                     for location in lib.locations:
-                        if os.path.commonprefix([dir_path, location]) == location:
+                        try:
+                            common = os.path.commonpath([os.path.abspath(dir_path), os.path.abspath(location)])
+                        except ValueError:
+                            continue
+                        if common == os.path.abspath(location):
                             return lib.key, dir_path
-        except (InfrastructureError, NetworkError, MediaServerError):
+        except InfrastructureError, NetworkError, MediaServerError:
             raise
         except Exception as err:  # type: ignore[unreachable]
             ExceptionUtils.exception_traceback(err)
@@ -409,7 +428,7 @@ class Plex(_IMediaClient):
             return []
         try:
             self._libraries = self._plex.library.sections()
-        except (InfrastructureError, NetworkError, MediaServerError):
+        except InfrastructureError, NetworkError, MediaServerError:
             raise
         except Exception as err:  # type: ignore[unreachable]
             ExceptionUtils.exception_traceback(err)
@@ -418,10 +437,10 @@ class Plex(_IMediaClient):
         for library in self._libraries:
             match library.type:
                 case "movie":
-                    library_type = MediaType.MOVIE.value
+                    library_type = ProviderMediaType.MOVIE.value
                     image_list_str = self.get_libraries_image(library.key, 1)
                 case "show":
-                    library_type = MediaType.TV.value
+                    library_type = ProviderMediaType.SERIES.value
                     image_list_str = self.get_libraries_image(library.key, 2)
                 case _:
                     continue
@@ -499,7 +518,7 @@ class Plex(_IMediaClient):
                 return {}
             ids = self.__get_ids(item.guids)
             return {"ProviderIds": {"Tmdb": ids["tmdb_id"], "Imdb": ids["imdb_id"]}}
-        except (InfrastructureError, NetworkError, MediaServerError):
+        except InfrastructureError, NetworkError, MediaServerError:
             raise
         except Exception as err:  # type: ignore[unreachable]
             ExceptionUtils.exception_traceback(err)
@@ -546,7 +565,7 @@ class Plex(_IMediaClient):
                         "tvdbid": ids["tvdb_id"],
                         "path": path,
                     }
-        except (InfrastructureError, NetworkError, MediaServerError):
+        except InfrastructureError, NetworkError, MediaServerError:
             raise
         except Exception as err:  # type: ignore[unreachable]
             ExceptionUtils.exception_traceback(err)
@@ -652,8 +671,8 @@ class Plex(_IMediaClient):
         for item in items:
             if item is None:
                 continue
-            item_type = MediaType.MOVIE.value if item.TYPE == "movie" else MediaType.TV.value
-            if item_type == MediaType.MOVIE.value:
+            item_type = ProviderMediaType.MOVIE.value if item.TYPE == "movie" else ProviderMediaType.SERIES.value
+            if item_type == ProviderMediaType.MOVIE.value:
                 name = item.title
             else:
                 if item.parentIndex == 1:
@@ -685,9 +704,9 @@ class Plex(_IMediaClient):
         for item in items:
             if item is None:
                 continue
-            item_type = MediaType.MOVIE.value if item.TYPE == "movie" else MediaType.TV.value
+            item_type = ProviderMediaType.MOVIE.value if item.TYPE == "movie" else ProviderMediaType.SERIES.value
             link = self.get_play_url(item.key)
-            title = item.title if item_type == MediaType.MOVIE.value else f"{item.parentTitle} 第{item.index}季"
+            title = item.title if item_type == ProviderMediaType.MOVIE.value else f"{item.parentTitle} 第{item.index}季"
             image = self.get_nt_image_url(item.posterUrl)
             ret_resume.append({"id": item.key, "name": title, "type": item_type, "image": image, "link": link})
         return ret_resume

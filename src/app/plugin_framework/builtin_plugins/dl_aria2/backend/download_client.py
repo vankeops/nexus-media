@@ -3,7 +3,7 @@ from typing import Any
 
 from app.core.exceptions import InfrastructureError, NetworkError
 from app.downloader.client._base import _IDownloadClient
-from app.downloader.schema import ConfigField, DownloaderConfigSchema
+from app.downloader.schema import ConfigField, DownloaderConfigSchema, queue_config_fields
 from app.downloader.strategy import RemoveStrategy
 from app.infrastructure.http.client import HttpClient
 from app.schemas.download import Torrent, TorrentStatus
@@ -14,6 +14,7 @@ from .pyaria2 import PyAria2
 
 class Aria2(_IDownloadClient):
     client_id = "aria2"
+    color = "#0EA5E9"
     client_type = "aria2"
     client_name = "Aria2"
     supports_pt = False  # Aria2 不支持 PT 私有站点种子
@@ -32,6 +33,7 @@ class Aria2(_IDownloadClient):
             ),
             ConfigField(id="port", required=True, title="端口", type="text", placeholder="6800"),
             ConfigField(id="secret", required=True, title="令牌", type="text", placeholder=""),
+            *queue_config_fields("native", 5),
         ],
     )
 
@@ -145,7 +147,7 @@ class Aria2(_IDownloadClient):
                         p = HttpClient().get(content, follow_redirects=False)
                         if p.headers.get("Location"):
                             content = p.headers.get("Location") or ""
-                    except (InfrastructureError, NetworkError):
+                    except InfrastructureError, NetworkError:
                         raise
                     except Exception as result:
                         ExceptionUtils.exception_traceback(result)
@@ -154,7 +156,7 @@ class Aria2(_IDownloadClient):
             else:
                 result = self._client.addTorrent(torrent=content, uris=[], options={"dir": download_dir})
                 return bool(result)
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -165,7 +167,7 @@ class Aria2(_IDownloadClient):
             return False
         try:
             return bool(self._client.unpause(gid=ids))
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -176,7 +178,7 @@ class Aria2(_IDownloadClient):
             return False
         try:
             return bool(self._client.pause(gid=ids))
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -187,7 +189,7 @@ class Aria2(_IDownloadClient):
             return False
         try:
             return bool(self._client.forceRemove(gid=ids))
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -204,7 +206,7 @@ class Aria2(_IDownloadClient):
             options = self._client.getGlobalOption()
             if isinstance(options, dict) and options.get("dir"):
                 return [str(options["dir"])]
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -227,7 +229,7 @@ class Aria2(_IDownloadClient):
             if speed_opt.get("max-overall-download-limit") != dl_limit:
                 speed_opt["max-overall-download-limit"] = dl_limit
             return bool(self._client.changeGlobalOption(speed_opt))
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -245,7 +247,7 @@ class Aria2(_IDownloadClient):
         try:
             files = self._client.getFiles(gid=tid)
             return files if isinstance(files, list) else None
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)

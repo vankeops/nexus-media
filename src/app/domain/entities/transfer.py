@@ -7,6 +7,10 @@ import os
 from dataclasses import dataclass, fields
 from typing import Any, Optional
 
+from app.domain.media_ref import canonical_metadata_ref, is_tmdb_media
+from app.domain.season import parse_season_episode, season_episode_label
+from app.utils.transfer_ledger import encode_ledger_id
+
 
 @dataclass
 class TransferHistoryEntity:
@@ -27,6 +31,21 @@ class TransferHistoryEntity:
     dest_path: str
     dest_filename: str
     date: str
+    poster: str | None = None
+    dst_backend: str | None = None
+    identity_id: str | None = None
+    series_key: str | None = None
+    anchor_provider: str | None = None
+    anchor_external_id: str | None = None
+    content_profile: str | None = None
+    source_state: str | None = None
+    source_deleted_at: str | None = None
+    dest_state: str | None = None
+    dest_deleted_at: str | None = None
+    files_checked_at: str | None = None
+    season_number: int | None = None
+    episode_number: int | None = None
+    episode_end: int | None = None
 
     @property
     def is_renamed(self) -> bool:
@@ -48,15 +67,19 @@ class TransferHistoryEntity:
         """源和目标是否在同一盘（简单字符串前缀判断）"""
         if not self.source_path or not self.dest_path:
             return False
-        common = os.path.commonprefix([self.source_path, self.dest_path])
-        return bool(common and common != "/")
+        try:
+            common = os.path.commonpath([os.path.abspath(self.source_path), os.path.abspath(self.dest_path)])
+        except ValueError:
+            return False
+        return bool(common and common != os.path.sep)
 
     @property
     def is_season_pack(self) -> bool:
-        """是否为整季包（season_episode 不含具体集数标记）"""
-        if not self.season_episode:
+        """是否为整季包（无具体集号）"""
+        if self.episode_number is not None:
             return False
-        return "E" not in self.season_episode.upper()
+        season, episode, _ = parse_season_episode(self.season_episode)
+        return season is not None and episode is None
 
     @classmethod
     def from_orm(cls, orm_model) -> Optional["TransferHistoryEntity"]:
@@ -78,6 +101,63 @@ class TransferHistoryEntity:
             dest_path=orm_model.DEST_PATH or "",
             dest_filename=orm_model.DEST_FILENAME or "",
             date=orm_model.DATE or "",
+            poster=getattr(orm_model, "POSTER", None),
+            dst_backend=getattr(orm_model, "DST_BACKEND", None),
+            identity_id=getattr(orm_model, "IDENTITY_ID", None),
+            series_key=getattr(orm_model, "SERIES_KEY", None),
+            anchor_provider=getattr(orm_model, "ANCHOR_PROVIDER", None),
+            anchor_external_id=getattr(orm_model, "ANCHOR_EXTERNAL_ID", None),
+            content_profile=getattr(orm_model, "CONTENT_PROFILE", None),
+            source_state=getattr(orm_model, "SOURCE_STATE", None),
+            source_deleted_at=getattr(orm_model, "SOURCE_DELETED_AT", None),
+            dest_state=getattr(orm_model, "DEST_STATE", None),
+            dest_deleted_at=getattr(orm_model, "DEST_DELETED_AT", None),
+            files_checked_at=getattr(orm_model, "FILES_CHECKED_AT", None),
+            season_number=getattr(orm_model, "SEASON_NUMBER", None),
+            episode_number=getattr(orm_model, "EPISODE_NUMBER", None),
+            episode_end=getattr(orm_model, "EPISODE_END", None),
+        )
+
+    @classmethod
+    def from_ledger(cls, orm_model) -> Optional["TransferHistoryEntity"]:
+        """从统一转移账本映射为历史实体；ID 使用偏移命名空间."""
+        if orm_model is None:
+            return None
+        season_number = getattr(orm_model, "SEASON_NUMBER", None)
+        episode_number = getattr(orm_model, "EPISODE_NUMBER", None)
+        episode_end = getattr(orm_model, "EPISODE_END", None)
+        origin = str(getattr(orm_model, "ORIGIN", "") or "")
+        return cls(
+            id=encode_ledger_id(getattr(orm_model, "ID", 0)),
+            mode=getattr(orm_model, "MODE", None) or "",
+            media_type=getattr(orm_model, "MEDIA_TYPE", None) or "",
+            category=getattr(orm_model, "CATEGORY", None) or "",
+            tmdb_id=int(getattr(orm_model, "TMDBID", 0) or 0),
+            title=getattr(orm_model, "TITLE", None) or "",
+            year=getattr(orm_model, "YEAR", None) or "",
+            season_episode=season_episode_label(season_number, episode_number, episode_end),
+            source=getattr(orm_model, "SOURCE", None) or ("目录同步" if origin == "directory_sync" else ""),
+            source_path=getattr(orm_model, "SOURCE_PATH", None) or "",
+            source_filename=getattr(orm_model, "SOURCE_FILENAME", None) or "",
+            dest=getattr(orm_model, "DEST_PATH", None) or "",
+            dest_path=getattr(orm_model, "DEST_PATH", None) or "",
+            dest_filename=getattr(orm_model, "DEST_FILENAME", None) or "",
+            date=getattr(orm_model, "LAST_AT", None) or getattr(orm_model, "FIRST_AT", None) or "",
+            poster=getattr(orm_model, "POSTER", None),
+            dst_backend=getattr(orm_model, "DEST_BACKEND", None),
+            identity_id=getattr(orm_model, "IDENTITY_ID", None),
+            series_key=getattr(orm_model, "SERIES_KEY", None),
+            anchor_provider=getattr(orm_model, "ANCHOR_PROVIDER", None),
+            anchor_external_id=getattr(orm_model, "ANCHOR_EXTERNAL_ID", None),
+            content_profile=getattr(orm_model, "CONTENT_PROFILE", None),
+            source_state=getattr(orm_model, "SOURCE_STATE", None),
+            source_deleted_at=getattr(orm_model, "SOURCE_DELETED_AT", None),
+            dest_state=getattr(orm_model, "DEST_STATE", None),
+            dest_deleted_at=getattr(orm_model, "DEST_DELETED_AT", None),
+            files_checked_at=getattr(orm_model, "FILES_CHECKED_AT", None),
+            season_number=season_number,
+            episode_number=episode_number,
+            episode_end=episode_end,
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -96,10 +176,14 @@ class TransferHistoryEntity:
             "mode": self.mode,
             "type": self.media_type,
             "category": self.category,
-            "tmdbid": self.tmdb_id,
+            "tmdbid": self.tmdb_id if is_tmdb_media(self) else "",
+            "metadata_ref": canonical_metadata_ref(self),
             "title": self.title,
             "year": self.year,
             "season_episode": self.season_episode,
+            "season_number": self.season_number,
+            "episode_number": self.episode_number,
+            "episode_end": self.episode_end,
             "source": self.source,
             "source_path": self.source_path,
             "source_filename": self.source_filename,
@@ -107,6 +191,16 @@ class TransferHistoryEntity:
             "dest_path": self.dest_path,
             "dest_filename": self.dest_filename,
             "date": self.date,
+            "poster": self.poster,
+            "identity_id": self.identity_id,
+            "anchor_provider": self.anchor_provider,
+            "anchor_external_id": self.anchor_external_id,
+            "content_profile": self.content_profile,
+            "source_state": self.source_state,
+            "source_deleted_at": self.source_deleted_at,
+            "dest_state": self.dest_state,
+            "dest_deleted_at": self.dest_deleted_at,
+            "files_checked_at": self.files_checked_at,
         }
 
 

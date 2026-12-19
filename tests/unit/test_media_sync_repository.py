@@ -9,6 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.db.models import Base
+from app.db.repositories.media_identity_repository import MediaIdentityRepository
 from app.db.repositories.media_sync_repository import MediaSyncRepository
 from app.db.session import SessionManager
 
@@ -20,9 +21,16 @@ def repo():
     manager = SessionManager()
     manager._engine = engine
     manager._factory = sessionmaker(bind=engine, expire_on_commit=False)
+    original_sync = MediaSyncRepository._session_manager
+    original_identity = MediaIdentityRepository._session_manager
     MediaSyncRepository._session_manager = manager
-    yield MediaSyncRepository()
-    engine.dispose()
+    MediaIdentityRepository._session_manager = manager
+    try:
+        yield MediaSyncRepository()
+    finally:
+        MediaSyncRepository._session_manager = original_sync
+        MediaIdentityRepository._session_manager = original_identity
+        engine.dispose()
 
 
 class TestMediaSyncTypeCoercion:
@@ -48,6 +56,9 @@ class TestMediaSyncTypeCoercion:
         assert item is not None
         assert item.TMDBID == "157336"
         assert item.YEAR == "2014"
+        assert item.ANCHOR_PROVIDER == "tmdb"
+        assert item.ANCHOR_EXTERNAL_ID == "157336"
+        assert item.CONTENT_PROFILE == "default"
 
     def test_query_item_with_int_year_and_tmdbid_matches(self, repo):
         repo.insert_item(
@@ -70,3 +81,24 @@ class TestMediaSyncTypeCoercion:
 
     def test_query_item_no_match_returns_none(self, repo):
         assert repo.query_item(server_type="emby", title="不存在", tmdbid=0) is None
+
+    def test_query_item_is_strictly_scoped_to_server_instance(self, repo):
+        repo.insert_item(
+            "emby",
+            {
+                "id": "shared-id",
+                "library": "普通",
+                "type": "movie",
+                "title": "同名电影",
+                "year": 2026,
+                "tmdbid": 100,
+            },
+            server_id=1,
+        )
+        assert repo.query_item(server_type="emby", title="同名电影", server_id=1) is not None
+        assert repo.query_item(server_type="emby", title="同名电影", server_id=2) is None
+
+    def test_statistics_are_strictly_scoped_to_server_instance(self, repo):
+        repo.save_statistics("emby", total_count=10, movie_count=8, tv_count=2, server_id=1)
+        assert repo.get_statistics("emby", server_id=1) is not None
+        assert repo.get_statistics("emby", server_id=2) is None

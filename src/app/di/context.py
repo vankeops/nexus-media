@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from app.events.bus import EventBus
-    from app.infrastructure.queue.base import MessageQueue
+    from app.infrastructure.message_queue.base import MessageQueue
     from app.infrastructure.thread import ThreadExecutor
     from app.media.identity.builder import IdentityIndexBuilder
     from app.media.identity.graph import EditionGraph
@@ -83,6 +83,8 @@ class AppContext:
     site_resolver: Any
     site_favicon_service: Any
     media_info_service: Any
+    metadata_admin_service: Any
+    discovery_service: Any
     media_config_service: Any
     media_file_service: Any
     media_library_service: Any
@@ -104,13 +106,15 @@ class AppContext:
     search_orchestrator: Any
     backup_restore_service: Any
     user_manage_service: Any
-    tmdb_blacklist_service: Any
+    metadata_blacklist_service: Any
     download_service: Any
     plugin_framework_service: Any
     plugin_market_service: Any
     storage_backend_service: Any
     search_result_service: Any
     transfer_history_service: Any
+    scrape_queue_service: Any
+    transfer_queue_service: Any
     subscribe_calendar_service: Any
     subscribe_history_service: Any
     words_service: Any
@@ -135,8 +139,15 @@ class AppContext:
     knowledge_ingestor: Any = None
     conversation_store: Any = None
     semantic_memory: Any = None
+    agent_runtime: Any = None
 
     # 站点授权服务（L3，默认 None 兼容未装配场景）
     site_grant_service: Any = None
     # 渠道身份绑定服务
     channel_binding_service: Any = None
+    # 自定义 RSS 源服务
+    custom_rss_service: Any = None
+    # 媒体库批量重命名服务（默认 None 兼容最小构造）
+    library_rename_service: Any = None
+    # 元数据统一入口（ADR-028，默认 None 兼容最小构造）
+    metadata_gateway: Any = None

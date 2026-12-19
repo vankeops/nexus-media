@@ -21,10 +21,10 @@ from app.db.repositories.storage_backend_repo_adapter import StorageBackendRepos
 from app.domain.entities.sync import SyncPathEntity
 from app.domain.entities.transfer import TransferUnknownEntity
 from app.domain.enums import SyncType
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.infrastructure.distributed_lock.lock_manager import get_lock_manager
 from app.infrastructure.thread import ThreadExecutor
-from app.media import MediaCache
+from app.media.metadata.gateway import MetadataContext, MetadataGateway
 from app.schemas.sync import (
     ManualTransferResultDTO,
     ReIdentifyResultDTO,
@@ -47,19 +47,21 @@ class SyncService:
     - 手工转移/自定义识别/重新识别的业务编排
     """
 
+    _metadata_gateway: MetadataGateway | None = None
+
     def __init__(
         self,
         sync: Sync,
         filetransfer: FileTransfer,
-        media_cache: MediaCache,
         thread_executor: ThreadExecutor,
         storage_backend_repo: StorageBackendRepositoryAdapter,
+        metadata_gateway: MetadataGateway | None = None,
     ):
         self._sync = sync
         self._filetransfer = filetransfer
-        self._media_cache = media_cache
         self._thread_executor = thread_executor
         self._storage_backend_repo = storage_backend_repo
+        self._metadata_gateway = metadata_gateway
 
     # ---------- 同步目录校验 ----------
 
@@ -173,16 +175,16 @@ class SyncService:
         return SimpleResultDTO(success=True)
 
     @staticmethod
-    def build_media_type(mtype: str) -> MediaType:
-        """根据前端类型字符串解析为 MediaType 枚举"""
-        return MediaType.from_string(mtype)
+    def build_media_type(mtype: str) -> ProviderMediaType:
+        """根据前端类型字符串解析为 ProviderMediaType 枚举"""
+        return ProviderMediaType.from_value(mtype)
 
     def manual_transfer(
         self,
         inpath: str,
         syncmod,
         outpath: str | None = None,
-        media_type: MediaType | None = None,
+        media_type: ProviderMediaType | None = None,
         episode_format: str | None = None,
         episode_details: str | None = None,
         episode_part: str | None = None,
@@ -193,15 +195,46 @@ class SyncService:
         need_fix_all: bool = False,
         src_backend_id: str = "local",
         dst_backend_id: str = "",
+        content_profile: str | None = None,
+        provider: str | None = None,
+        external_id: str | None = None,
+        allow_private: bool = False,
+        permissions: set[str] | None = None,
     ) -> ManualTransferResultDTO:
         """
         手工转移文件
         验证参数后提交后台线程执行，避免 API 超时
         支持 webdav/openlist 等远程存储源：先暂存到本地临时目录再走本地转移管道
+        自定义内容画像通过插件 provider 注入元数据，不走 TMDB。
         """
         inpath = os.path.normpath(inpath)
         if outpath:
             outpath = os.path.normpath(outpath)
+
+        episode = None
+        if episode_format:
+            episode = (
+                EpisodeFormat(episode_format, episode_details or "", episode_part or "", episode_offset or ""),
+                need_fix_all,
+            )
+
+        tmdb_info = None
+        if provider and external_id:
+            tmdb_info, media_type = self._resolve_manual_provider_info(
+                media_type,
+                content_profile,
+                provider,
+                external_id,
+                allow_private=allow_private,
+                permissions=permissions,
+            )
+            if not tmdb_info:
+                return ManualTransferResultDTO(success=False, message="识别失败，无法获取插件元数据")
+        elif tmdbid:
+            tmdb_info, media_type = self._resolve_manual_tmdb_info(media_type, tmdbid)
+            if not tmdb_info:
+                return ManualTransferResultDTO(success=False, message="识别失败，无法查询到TMDB信息")
+
         # 目标后端（用于判断是否同源后端）
         dst_backend_obj = self._resolve_dst_backend_by_dest(outpath or "", dst_backend_id or None)
         if src_backend_id and src_backend_id != "local":
@@ -210,17 +243,6 @@ class SyncService:
                 return ManualTransferResultDTO(success=False, message="输入路径不存在")
             # 同后端：无需下载暂存，直接走后端服务端复制
             if dst_backend_obj is not None and str(getattr(dst_backend_obj, "id", "")) == str(src_backend_id):
-                episode = None
-                if episode_format:
-                    episode = (
-                        EpisodeFormat(episode_format, episode_details or "", episode_part or "", episode_offset or ""),
-                        need_fix_all,
-                    )
-                tmdb_info = None
-                if tmdbid:
-                    tmdb_info, media_type = self._resolve_manual_tmdb_info(media_type, tmdbid)
-                    if not tmdb_info:
-                        return ManualTransferResultDTO(success=False, message="识别失败，无法查询到TMDB信息")
                 self._submit_manual_transfer(
                     inpath,
                     syncmod,
@@ -242,19 +264,6 @@ class SyncService:
         elif not os.path.exists(inpath):
             return ManualTransferResultDTO(success=False, message="输入路径不存在")
 
-        episode = None
-        if episode_format:
-            episode = (
-                EpisodeFormat(episode_format, episode_details or "", episode_part or "", episode_offset or ""),
-                need_fix_all,
-            )
-
-        tmdb_info = None
-        if tmdbid:
-            tmdb_info, media_type = self._resolve_manual_tmdb_info(media_type, tmdbid)
-            if not tmdb_info:
-                return ManualTransferResultDTO(success=False, message="识别失败，无法查询到TMDB信息")
-
         # 根据目的目录查找目标后端
         dst_backend = dst_backend_obj or self._resolve_dst_backend_by_dest(outpath or "")
 
@@ -262,20 +271,99 @@ class SyncService:
             inpath, syncmod, outpath, media_type, episode, min_filesize, tmdb_info, season, dst_backend
         )
 
+    def _resolve_manual_provider_info(
+        self,
+        media_type: ProviderMediaType | None,
+        content_profile: str | None,
+        provider: str,
+        external_id: str,
+        *,
+        allow_private: bool = False,
+        permissions: set[str] | None = None,
+    ):
+        """按插件 provider 构造转移元数据，不依赖 TMDB."""
+        if self._metadata_gateway is None:
+            return None, media_type or ProviderMediaType.MOVIE
+        record = self._metadata_gateway.lookup(
+            provider,
+            str(external_id),
+            context=MetadataContext(
+                permissions=frozenset(permissions or ()),
+                content_profile=str(content_profile or "default"),
+                purpose="sync",
+                allow_private=allow_private,
+            ),
+            media_type=media_type,
+            content_profile=content_profile,
+        )
+        if not record:
+            return None, media_type or ProviderMediaType.MOVIE
+
+        resolved_type = media_type or ProviderMediaType.from_value(str(record.get("media_type") or ""))
+        if resolved_type == ProviderMediaType.UNKNOWN:
+            resolved_type = ProviderMediaType.MOVIE
+        images = record.get("images") or {}
+        posters = images.get("poster") or []
+        poster = record.get("poster") or (posters[0].get("url") if posters else "")
+        profile = str(content_profile or record.get("content_profile") or "default")
+        payload = {
+            "id": 0,
+            "media_type": resolved_type.value,
+            "title": str(record.get("title") or external_id),
+            "original_title": record.get("original_title"),
+            "year": str(record.get("year") or ""),
+            "release_date": record.get("release_date") or "",
+            "overview": record.get("overview") or "",
+            "vote_average": record.get("vote_average") or 0,
+            "poster_path": poster or "",
+            "genres": record.get("genres") or [],
+            "content_profile": profile,
+            "anchor_provider": provider,
+            "anchor_external_id": str(external_id),
+            "provider": provider,
+            "provider_data": record,
+        }
+        return payload, resolved_type
+
     def _resolve_manual_tmdb_info(self, media_type, tmdbid):
         """手动转移解析 TMDB 信息；类型选错（如电视剧按电影）时回退另一类型.
 
-        返回 (tmdb_info, media_type)；回退命中时返回纠正后的类型，避免入库到错误目录。
+        优先**实时查询**（不依赖缓存是否命中），返回 (tmdb_info, media_type)；
+        回退命中时返回纠正后的类型，避免入库到错误目录。
         """
-        primary = media_type or MediaType.MOVIE
-        info = self._media_cache.get_tmdb_info(mtype=primary, tmdbid=tmdbid)
-        if info:
-            return info, primary
-        alt = MediaType.TV if primary == MediaType.MOVIE else MediaType.MOVIE
-        info = self._media_cache.get_tmdb_info(mtype=alt, tmdbid=tmdbid)
-        if info:
-            return info, alt
+        primary = media_type or ProviderMediaType.MOVIE
+        alternates = [primary]
+        alt = ProviderMediaType.SERIES if primary == ProviderMediaType.MOVIE else ProviderMediaType.MOVIE
+        if alt not in alternates:
+            alternates.append(alt)
+        for mtype in alternates:
+            info = self._fetch_tmdb_info(mtype, tmdbid)
+            if info:
+                return info, self._media_type_from_info(info, mtype)
         return None, primary
+
+    def _fetch_tmdb_info(self, mtype, tmdbid):
+        """按 provider 引用查询详情；TMDB 兼容路径仅在网关内部处理."""
+        if self._metadata_gateway is None:
+            log.warn("[Rmt]元数据网关不可用，无法查询详情")
+            return None
+        try:
+            return self._metadata_gateway.details("tmdb", tmdbid, media_type=mtype)
+        except Exception as err:
+            log.warn(f"[Rmt]查询详情失败：{str(err)}")
+            return None
+
+    @staticmethod
+    def _media_type_from_info(info, fallback):
+        """以 TMDB 详情里的 media_type 为准纠正类型，缺失时用回退值"""
+        mtype = info.get("media_type") if isinstance(info, dict) else None
+        if isinstance(mtype, ProviderMediaType):
+            return mtype
+        if mtype:
+            parsed = ProviderMediaType.from_value(str(mtype))
+            if parsed != ProviderMediaType.UNKNOWN:
+                return parsed
+        return fallback
 
     def _submit_manual_transfer(
         self,
@@ -336,7 +424,7 @@ class SyncService:
                 if hasattr(config, k):
                     setattr(config, k, v)
             return StorageBackendFactory.create(config)
-        except (ServiceError, RepositoryError, DomainError):
+        except ServiceError, RepositoryError, DomainError:
             raise
         except Exception as e:  # noqa: BLE001
             log.debug(f"[Sync]忽略异常: {e}")
@@ -426,9 +514,9 @@ class SyncService:
                     unknowninfo = self._filetransfer.get_unknown_info_by_id(wid)
                     if not unknowninfo:
                         return
-                    path = unknowninfo.path
-                    dest_dir = str(unknowninfo.dest or "")
-                    operation = unknowninfo.mode or ""
+                    path = getattr(unknowninfo, "PATH", None) or getattr(unknowninfo, "path", "")
+                    dest_dir = str(getattr(unknowninfo, "DEST", None) or getattr(unknowninfo, "dest", "") or "")
+                    operation = getattr(unknowninfo, "MODE", None) or getattr(unknowninfo, "mode", "") or ""
                     # 路径已不存在（已转移/已删除）的未识别项直接跳过，避免无效识别
                     if not path or not os.path.exists(path):
                         log.info(f"[ReIdentify]未识别项路径不存在，跳过：{path}")
@@ -437,9 +525,13 @@ class SyncService:
                     transinfo = self._filetransfer.get_transfer_info_by_id(wid)
                     if not transinfo:
                         return
-                    path = os.path.join(str(transinfo.source_path or ""), str(transinfo.source_filename or ""))
-                    dest_dir = str(transinfo.dest or "")
-                    operation = transinfo.mode or ""
+                    source_path = getattr(transinfo, "SOURCE_PATH", None) or getattr(transinfo, "source_path", "")
+                    source_filename = getattr(transinfo, "SOURCE_FILENAME", None) or getattr(
+                        transinfo, "source_filename", ""
+                    )
+                    path = os.path.join(str(source_path or ""), str(source_filename or ""))
+                    dest_dir = str(getattr(transinfo, "DEST", None) or getattr(transinfo, "dest", "") or "")
+                    operation = getattr(transinfo, "MODE", None) or getattr(transinfo, "mode", "") or ""
                 else:
                     return
 
@@ -455,10 +547,11 @@ class SyncService:
                     in_path=path,
                     target_dir=dest_dir,
                     dst_backend=dst_backend,
+                    force_scrape=True,
                 )
                 if succ_flag and flag == "unidentification":
                     self._filetransfer.update_transfer_unknown_state(path)
-            except (ServiceError, RepositoryError, DomainError):
+            except ServiceError, RepositoryError, DomainError:
                 raise
             except Exception as err:
                 ExceptionUtils.exception_traceback(err)
@@ -568,13 +661,17 @@ class SyncService:
 
     @staticmethod
     def rename_file(path: str, name: str) -> SimpleResultDTO:
-        """重命名文件/目录"""
+        """重命名文件/目录（仅允许同目录内重命名，杜绝路径穿越）"""
         if not path or not name:
             return SimpleResultDTO(success=True)
+        # 仅取文件名部分：name 含 / 或 ../ 或为绝对路径时不得逃逸原目录
+        safe_name = os.path.basename(str(name).strip())
+        if not safe_name or safe_name in (".", ".."):
+            return SimpleResultDTO(success=False, message="无效的文件名")
         try:
-            shutil.move(path, os.path.join(os.path.dirname(path), name))
+            shutil.move(path, os.path.join(os.path.dirname(path), safe_name))
             return SimpleResultDTO(success=True)
-        except (ServiceError, RepositoryError, DomainError):
+        except ServiceError, RepositoryError, DomainError:
             raise
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
@@ -613,7 +710,7 @@ class SyncService:
             obj = cls()
             if hasattr(obj, method_name):
                 return getattr(obj, method_name)()
-        except (ServiceError, RepositoryError, DomainError):
+        except ServiceError, RepositoryError, DomainError:
             raise
         except Exception as e:  # noqa: BLE001
             log.debug(f"[Sync]忽略异常: {e}")
@@ -647,7 +744,7 @@ class SyncService:
             if module_obj:
                 if hasattr(module_obj, "init_config"):
                     module_obj.init_config()
-        except (ServiceError, RepositoryError, DomainError):
+        except ServiceError, RepositoryError, DomainError:
             raise
         except Exception as e:
             ret = None

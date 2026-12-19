@@ -8,9 +8,13 @@ from typing import Any
 import log
 from app.core.constants import DEFAULT_MOVIE_FORMAT, DEFAULT_TV_FORMAT
 from app.core.settings import settings
-from app.db.repositories.category_repo_adapter import CategoryConfigRepositoryAdapter
 from app.db.repositories.storage_backend_repo_adapter import StorageBackendRepositoryAdapter
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
+from app.media.metadata.naming import (
+    list_naming_profiles,
+    naming_field_keys,
+    render_naming_fields,
+)
 from app.services.media_config_service import MediaConfigService
 from app.services.transfer.name_format import render
 from app.storage import StorageBackendFactory
@@ -18,6 +22,36 @@ from app.storage.backends.base import StorageConfig, StorageType
 from app.storage.backends.local import LocalStorageBackend
 from app.storage.config_models import LocalStorageConfig
 from app.utils import NumberUtils, PathUtils, StringUtils, SystemUtils
+
+
+def dedupe_path_segments(value: str) -> str:
+    """折叠相邻重复目录，例如 FC2/FC2 只保留一层."""
+    parts = str(value or "").split("/")
+    result: list[str] = []
+    for part in parts:
+        if result and part and result[-1] == part:
+            continue
+        result.append(part)
+    return "/".join(result)
+
+
+def naming_profile_provides_category(media: Any, snapshot: Any = None) -> bool:
+    """命名 profile 若声明自带分类目录，核心不再叠加通用分类目录."""
+    profile = str(getattr(snapshot, "content_profile", None) or getattr(media, "content_profile", None) or "").strip()
+    if not profile or profile == "default":
+        return False
+    return any(item.content_profile == profile and item.provides_category for item in list_naming_profiles())
+
+
+def safe_category_name(value: Any) -> str:
+    """分类目录只允许单段相对名称，避免子目录/路径穿越."""
+    category = str(value or "").strip()
+    if not category or category in {".", ".."}:
+        return ""
+    if "/" in category or "\\" in category or ":" in category:
+        log.warn(f"[TransferPathResolver]忽略非法分类目录名: {category!r}")
+        return ""
+    return category
 
 
 class TransferPathResolver:
@@ -72,12 +106,10 @@ class TransferPathResolver:
         storage_backend_repo: StorageBackendRepositoryAdapter | None = None,
     ) -> "TransferPathResolver":
         """从全局配置构造解析器."""
-        adapter = CategoryConfigRepositoryAdapter()
-        entities = adapter.get_all()
-        movie_flag = any(e.media_type == "movie" for e in entities)
-        tv_flag = any(e.media_type == "tv" for e in entities)
-        anime_flag = any(e.media_type == "anime" for e in entities)
         media_cfg = media_config_service.get_config()
+        movie_flag = media_cfg.get("movie_layout") == MediaConfigService.LAYOUT_CATEGORY
+        tv_flag = media_cfg.get("tv_layout") == MediaConfigService.LAYOUT_CATEGORY
+        anime_flag = media_cfg.get("anime_layout") == MediaConfigService.LAYOUT_CATEGORY
         media = settings.get("media")
 
         movie_path = media_cfg.get("movie_path") or []
@@ -202,6 +234,18 @@ class TransferPathResolver:
     def anime_category_flag(self):
         return self._anime_category_flag
 
+    @property
+    def movie_layout(self) -> str:
+        return MediaConfigService.LAYOUT_CATEGORY if self._movie_category_flag else MediaConfigService.LAYOUT_FLAT
+
+    @property
+    def tv_layout(self) -> str:
+        return MediaConfigService.LAYOUT_CATEGORY if self._tv_category_flag else MediaConfigService.LAYOUT_FLAT
+
+    @property
+    def anime_layout(self) -> str:
+        return MediaConfigService.LAYOUT_CATEGORY if self._anime_category_flag else MediaConfigService.LAYOUT_FLAT
+
     # ---------- 路径判断 ----------
 
     def is_target_dir_path(self, path):
@@ -223,10 +267,10 @@ class TransferPathResolver:
         """查询一个最好的目录返回."""
         if not mtype:
             return None
-        if mtype == MediaType.MOVIE:
+        if mtype == ProviderMediaType.MOVIE:
             dest_paths = self._movie_path
             backends = self._movie_backend
-        elif mtype == MediaType.TV:
+        elif mtype == ProviderMediaType.SERIES:
             dest_paths = self._tv_path
             backends = self._tv_backend
         else:
@@ -239,7 +283,7 @@ class TransferPathResolver:
         if isinstance(dest_paths, list) and len(dest_paths) == 1:
             return dest_paths[0]
         # 多后端集数更新：剧集已存在于某后端时，优先选择该目录，避免同一剧集分散到多个后端
-        if media is not None and mtype in (MediaType.TV, MediaType.ANIME):
+        if media is not None and mtype in (ProviderMediaType.SERIES, ProviderMediaType.ANIME):
             existing = self._find_existing_media_path(dest_paths, backends, media, media_service)
             if existing:
                 return existing
@@ -301,12 +345,12 @@ class TransferPathResolver:
                 return backend_list[idx] or "local"
         return "local"
 
-    def resolve_dst_backend(self, dist_path: str, mtype: MediaType):
+    def resolve_dst_backend(self, dist_path: str, mtype: ProviderMediaType):
         """根据目标路径和媒体类型解析目标存储后端."""
         backend_id = "local"
-        if mtype == MediaType.MOVIE:
+        if mtype == ProviderMediaType.MOVIE:
             backend_id = self._get_backend_for_path(dist_path, self._movie_path, self._movie_backend)
-        elif mtype == MediaType.TV:
+        elif mtype == ProviderMediaType.SERIES:
             backend_id = self._get_backend_for_path(dist_path, self._tv_path, self._tv_backend)
         else:
             backend_id = self._get_backend_for_path(dist_path, self._anime_path, self._anime_backend)
@@ -349,12 +393,12 @@ class TransferPathResolver:
         self._backend_cache[backend_id] = backend
         return backend
 
-    def list_enabled_dest_backends(self, mtype: MediaType) -> list[tuple[str, Any]]:
+    def list_enabled_dest_backends(self, mtype: ProviderMediaType) -> list[tuple[str, Any]]:
         """返回媒体类型下已启用（且非本地）的目标目录与后端实例列表，用于多后端镜像"""
-        if mtype == MediaType.MOVIE:
+        if mtype == ProviderMediaType.MOVIE:
             dest_paths = self._movie_path
             backend_ids = self._movie_backend
-        elif mtype == MediaType.TV:
+        elif mtype == ProviderMediaType.SERIES:
             dest_paths = self._tv_path
             backend_ids = self._tv_backend
         else:
@@ -372,8 +416,8 @@ class TransferPathResolver:
 
     # ---------- 格式化 ----------
 
-    def get_format_dict(self, media, media_service=None) -> dict:
-        """根据媒体信息，返回 Format 字典."""
+    def get_format_dict(self, media, media_service=None, snapshot=None) -> dict:
+        """根据媒体信息/快照，返回 Format 字典."""
         if not media:
             return {}
         if media_service is None and re.search(
@@ -393,73 +437,166 @@ class TransferPathResolver:
                 "但未传入 media_service，这两项将渲染为空，请检查 DI 配置"
             )
         episode_title = media_service.get_episode_title(media) if media_service else ""
-        en_title = media_service.get_tmdb_en_title(media) if media_service else ""
-        media_format_dict = {
-            "title": StringUtils.clear_file_name(media.title),
-            "en_title": StringUtils.clear_file_name(en_title),
-            "original_name": StringUtils.clear_file_name(os.path.splitext(media.org_string or "")[0]),
-            "rev_name": StringUtils.clear_file_name(os.path.splitext(media.rev_string or "")[0]),
-            "original_title": StringUtils.clear_file_name(media.original_title),
-            "name": StringUtils.clear_file_name(media.get_name()),
-            "year": media.year,
-            "edition": media.get_edtion_string() or None,
-            "videoFormat": media.resource_pix,
-            "source": media.resource_type,
-            "releaseGroup": media.resource_team,
-            "customization": media.customization,
-            "effect": media.resource_effect,
-            "videoCodec": media.video_encode,
-            "audioCodec": media.audio_encode,
-            "tmdbid": media.tmdb_id,
-            "imdbid": media.imdb_id,
-            "media_type": media.type.value if media.type else None,
-            "category": media.category,
-            "season": media.get_season_seq(),
-            "episode": media.get_episode_seqs(),
-            "episode_title": StringUtils.clear_file_name(episode_title),
-            "season_episode": f"{media.get_season_item()}{media.get_episode_items()}",
-            "part": media.part,
-        }
+        en_title = ""
+        if media_service is not None:
+            getter = getattr(media_service, "en_title", None)
+            if callable(getter):
+                value = getter(media)
+                en_title = value if isinstance(value, str) else ""
+        provider, provider_id = _snapshot_provider(snapshot) if snapshot else _media_provider(media)
+        media_format_dict = render_naming_fields(media, snapshot)
+        media_format_dict.update(
+            {
+                "title": StringUtils.clear_file_name(_snapshot_value(snapshot, "title", media.title)),
+                "en_title": StringUtils.clear_file_name(en_title),
+                "original_name": StringUtils.clear_file_name(os.path.splitext(media.org_string or "")[0]),
+                "rev_name": StringUtils.clear_file_name(os.path.splitext(media.rev_string or "")[0]),
+                "original_title": StringUtils.clear_file_name(
+                    _snapshot_value(snapshot, "original_title", media.original_title)
+                ),
+                "name": StringUtils.clear_file_name(media.get_name()),
+                "year": _snapshot_value(snapshot, "year", media.year),
+                "edition": media.get_edtion_string() or None,
+                "videoFormat": media.resource_pix,
+                "source": media.resource_type,
+                "releaseGroup": media.resource_team,
+                "customization": media.customization,
+                "effect": media.resource_effect,
+                "videoCodec": media.video_encode,
+                "audioCodec": media.audio_encode,
+                "tmdbid": _snapshot_ref(snapshot, "tmdb") or media.tmdb_id,
+                "imdbid": _snapshot_ref(snapshot, "imdb") or media.imdb_id,
+                "doubanid": _snapshot_ref(snapshot, "douban") or getattr(media, "douban_id", None),
+                "bgmid": provider_id if provider == "bangumi" else _snapshot_ref(snapshot, "bangumi"),
+                "provider": provider,
+                "provider_id": provider_id,
+                "content_profile": (
+                    snapshot.content_profile
+                    if snapshot
+                    else ("anime" if media.type == ProviderMediaType.ANIME else "default")
+                ),
+                "release_date": _snapshot_value(snapshot, "release_date", getattr(media, "release_date", None)),
+                "rating_douban": _snapshot_rating(snapshot, "douban"),
+                "rating_tmdb": _snapshot_rating(snapshot, "tmdb"),
+                "media_type": media.type.value if media.type else None,
+                "category": media.category,
+                "season": media.get_season_seq(),
+                "episode": media.get_episode_seqs(),
+                "episode_title": StringUtils.clear_file_name(episode_title),
+                "season_episode": f"{media.get_season_item()}{media.get_episode_items()}",
+                "part": media.part,
+            }
+        )
+        for key in naming_field_keys():
+            media_format_dict.setdefault(key, "\t")
         for i in media_format_dict:
             if not media_format_dict[i]:
                 media_format_dict[i] = "\t"
         return media_format_dict
 
-    def get_movie_dest_path(self, media_info, media_service=None):
+    def _profile_movie_format(self, media_info) -> str:
+        profile_key = str(getattr(media_info, "content_profile", "") or "")
+        if profile_key in ("", "default"):
+            return ""
+        for profile in list_naming_profiles():
+            if profile.content_profile != profile_key:
+                continue
+            return profile.templates.get("movie") or profile.default_movie
+        return ""
+
+    def get_movie_dest_path(self, media_info, media_service=None, snapshot=None):
         """计算电影文件路径."""
-        format_dict = self.get_format_dict(media_info, media_service)
+        format_dict = self.get_format_dict(media_info, media_service, snapshot)
+        profile_format = self._profile_movie_format(media_info)
+        if profile_format:
+            rendered = dedupe_path_segments(render(profile_format, format_dict).strip("/"))
+            dir_name, file_name = os.path.split(rendered)
+            source = str(getattr(media_info, "org_string", "") or "")
+            part = re.search(
+                r"(?i)((?:cd|part|pt|disk|disc|dvd)[1-9a-d])$",
+                os.path.splitext(os.path.basename(source))[0],
+            )
+            if part and not file_name.lower().endswith(part.group(1).lower()):
+                file_name = f"{file_name}-{part.group(1)}"
+            return dir_name, file_name
         dir_name = render(self._movie_dir_rmt_format, format_dict)
         file_name = render(self._movie_file_rmt_format, format_dict)
         return dir_name, file_name
 
-    def get_tv_dest_path(self, media_info, media_service=None):
+    @staticmethod
+    def _set_naming_default(format_dict: dict, key: str, value: str) -> None:
+        if format_dict.get(key) in (None, "", "\t"):
+            format_dict[key] = value
+
+    def get_tv_dest_path(self, media_info, media_service=None, snapshot=None):
         """计算电视剧文件路径."""
-        format_dict = self.get_format_dict(media_info, media_service)
+        format_dict = self.get_format_dict(media_info, media_service, snapshot)
         dir_name = render(self._tv_dir_rmt_format, format_dict)
         season_name = render(self._tv_season_rmt_format, format_dict)
         file_name = render(self._tv_file_rmt_format, format_dict)
         return dir_name, season_name, file_name
 
-    def get_dest_path_by_info(self, dest, meta_info, media_service):
+    def get_dest_path_by_info(self, dest, meta_info, media_service, snapshot=None):
         """拼装转移重命名后的新文件地址."""
         if not dest or not meta_info:
             return None
-        if meta_info.type == MediaType.MOVIE:
-            dir_name, _ = self.get_movie_dest_path(meta_info, media_service)
-            if self._movie_category_flag:
-                return os.path.join(dest, meta_info.category, dir_name)
-            else:
-                return os.path.join(dest, dir_name)
-        else:
-            dir_name, season_name, _ = self.get_tv_dest_path(meta_info, media_service)
-            if meta_info.type == MediaType.TV:
-                if self._tv_category_flag:
-                    return os.path.join(dest, meta_info.category, dir_name, season_name)
-                return os.path.join(dest, dir_name, season_name)
-            # 动漫：专用动漫目录时不加分类子目录；回退 TV 目录时按分类进子目录
-            is_dedicated_anime = any(PathUtils.is_path_in_path(p, dest) for p in self._anime_path)
-            if is_dedicated_anime:
-                return os.path.join(dest, dir_name, season_name)
-            if self._tv_category_flag:
-                return os.path.join(dest, meta_info.category, dir_name, season_name)
+        category = safe_category_name(getattr(meta_info, "category", ""))
+        profile_has_category = naming_profile_provides_category(meta_info, snapshot)
+        if meta_info.type == ProviderMediaType.MOVIE:
+            dir_name, _ = self.get_movie_dest_path(meta_info, media_service, snapshot)
+            if self._movie_category_flag and category and not profile_has_category:
+                return os.path.join(dest, category, dir_name)
+            return os.path.join(dest, dir_name)
+        dir_name, season_name, _ = self.get_tv_dest_path(meta_info, media_service, snapshot)
+        if meta_info.type == ProviderMediaType.SERIES:
+            if self._tv_category_flag and category and not profile_has_category:
+                return os.path.join(dest, category, dir_name, season_name)
             return os.path.join(dest, dir_name, season_name)
+        if self._anime_category_flag and category and not profile_has_category:
+            return os.path.join(dest, category, dir_name, season_name)
+        return os.path.join(dest, dir_name, season_name)
+
+
+def _media_provider(media) -> tuple[str | None, str | None]:
+    anchor_provider = str(getattr(media, "anchor_provider", "") or "")
+    anchor_external = str(getattr(media, "anchor_external_id", "") or "")
+    if anchor_provider and anchor_external:
+        return anchor_provider, anchor_external
+    # 运行路径只接受新的 anchor/identity；DB:/BG:/数字前缀仅保留在迁移层。
+    raw = str(getattr(media, "tmdb_id", "") or "")
+    if raw.isdigit():
+        return "tmdb", raw
+    return None, None
+
+
+def _snapshot_value(snapshot, name, fallback):
+    if snapshot is None:
+        return fallback
+    field = snapshot.fields.get(name)
+    if field is None or field.value in (None, ""):
+        return fallback
+    return field.value
+
+
+def _snapshot_ref(snapshot, provider):
+    if snapshot is None:
+        return None
+    for ref in snapshot.refs:
+        if ref.provider == provider:
+            return ref.external_id
+    return None
+
+
+def _snapshot_provider(snapshot):
+    provider = snapshot.primary_provider
+    if not provider and snapshot.refs:
+        provider = snapshot.refs[0].provider
+    if not provider:
+        return None, None
+    return provider, _snapshot_ref(snapshot, provider)
+
+
+def _snapshot_rating(snapshot, provider):
+    if snapshot is None:
+        return None
+    return snapshot.ratings.get(provider)

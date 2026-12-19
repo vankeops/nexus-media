@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from app.domain.enums import SearchType
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.message.core.client_manager import ClientManager, parse_client_config
 from app.message.core.command_manager import CommandManager
 from app.message.core.dispatcher import MessageDispatcher
@@ -362,7 +362,7 @@ class TestMessageBuilder:
     def test_send_rss_finished_movie_skips(self):
         builder = MessageBuilder(MagicMock(), MagicMock(), MagicMock())
         media = MagicMock()
-        media.type = MediaType.MOVIE
+        media.type = ProviderMediaType.MOVIE
         builder.send_rss_finished_message(media)
 
     def test_send_mediaserver_message_empty(self):
@@ -457,3 +457,18 @@ class TestMessageFacade:
         msg._client_manager.get_status.return_value = True
         result = msg.get_status("telegram", {})
         assert result is True
+
+
+class TestAutoRemoveMessageTitle:
+    def test_title_not_duplicated_or_double_emoji(self):
+        client_mgr = MagicMock()
+        client = {"id": 1, "name": "wx", "switches": ["auto_remove_torrents"]}
+        client_mgr.active_clients = [client]
+        dispatcher = MagicMock()
+        builder = MessageBuilder(client_mgr, dispatcher, MagicMock())
+
+        builder.send_auto_remove_torrents_message("暂停BT", "共暂停 1 个种子")
+
+        kwargs = dispatcher.sendmsg.call_args.kwargs
+        assert kwargs["title"] == "暂停BT"
+        assert "🗑️" not in kwargs["title"]

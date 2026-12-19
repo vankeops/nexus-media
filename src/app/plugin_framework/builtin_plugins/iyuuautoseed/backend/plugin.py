@@ -12,7 +12,7 @@ from app.core.constants import PT_TAG
 from app.plugin_framework.builtin_plugins.iyuuautoseed.backend.iyuu.iyuu_helper import IyuuHelper
 from app.plugin_framework.context import PluginContext
 from app.schemas.download import Torrent, TorrentStatus
-from app.sites.torrent import Torrent as TorrentUtil
+from app.sites.download.torrent import Torrent as TorrentUtil
 from app.utils.json_utils import JsonUtils
 
 
@@ -101,7 +101,7 @@ class IYUUAutoSeedPlugin:
 
     def on_enable(self):
         self.ctx.info("IYUU自动辅种插件已启用")
-        self.ctx.register_api("bindable_sites", self._api_bindable_sites)
+        self.ctx.register_api("bindable_sites", self._api_bindable_sites, methods=("GET",))
         self.ctx.register_api("bind_site", self._api_bind_site)
         self._start_service()
 

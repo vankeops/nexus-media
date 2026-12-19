@@ -18,37 +18,12 @@ from urllib.parse import urljoin, urlparse, urlsplit
 import httpx
 
 import log
+from app.domain.plugin_market import MarketSource, PluginMarketStore
 from app.services.plugin_package_auditor import PluginPackageAuditor
 
 # 目录式市场索引（catalog.json）的最小必需字段
 _CATALOG_REQUIRED = ("market_version", "id", "plugins")
 _PLUGIN_ENTRY_REQUIRED = ("id", "path")
-
-
-@dataclass
-class MarketSource:
-    """市场源"""
-
-    name: str
-    url: str
-    enabled: bool = True
-    auto_update: bool = False
-    public_key: str = ""
-    last_sync_at: str = ""
-    last_error: str = ""
-    source_id: str = ""
-
-    def to_dict(self) -> dict:
-        return {
-            "source_id": self.source_id or self.name,
-            "name": self.name,
-            "url": self.url,
-            "enabled": self.enabled,
-            "auto_update": self.auto_update,
-            "public_key": self.public_key,
-            "last_sync_at": self.last_sync_at,
-            "last_error": self.last_error,
-        }
 
 
 @dataclass
@@ -60,22 +35,6 @@ class MarketCatalog:
     plugins: list[dict] = field(default_factory=list)  # [{id, path, updated_at}]
     synced_at: float = 0.0
     error: str = ""
-
-
-class PluginMarketStore:
-    """市场源存储抽象（DB 仓库或内存实现）"""
-
-    def list(self) -> list[MarketSource]:
-        raise NotImplementedError
-
-    def add(self, source: MarketSource) -> MarketSource:
-        raise NotImplementedError
-
-    def update(self, source: MarketSource) -> MarketSource:
-        raise NotImplementedError
-
-    def delete(self, source_id: str) -> bool:
-        raise NotImplementedError
 
 
 class PluginMarketService:
@@ -142,8 +101,15 @@ class PluginMarketService:
             ):
                 raise ValueError(f"市场源指向内部网络，已拒绝: {url}")
 
+    @staticmethod
+    def _fresh_url(url: str) -> str:
+        """GitHub raw 默认缓存 5 分钟，同步时加时间戳确保立即拿到新目录."""
+        if "raw.githubusercontent.com" in url:
+            return f"{url}{'&' if '?' in url else '?'}t={int(time.time())}"
+        return url
+
     def _default_http_get(self, url: str) -> str:
-        resp = httpx.get(url, timeout=30, follow_redirects=False)
+        resp = httpx.get(self._fresh_url(url), timeout=30, follow_redirects=False)
         resp.raise_for_status()
         return resp.text
 
@@ -369,7 +335,7 @@ class PluginMarketService:
     # ------------------------------------------------------------ 包审计（安装门禁）
 
     def _default_http_get_bytes(self, url: str) -> bytes:
-        resp = httpx.get(url, timeout=60, follow_redirects=False)
+        resp = httpx.get(self._fresh_url(url), timeout=60, follow_redirects=False)
         resp.raise_for_status()
         return resp.content
 

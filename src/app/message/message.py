@@ -16,6 +16,7 @@ from app.message.core.governor_store import build_governor_store
 from app.message.core.message_builder import MessageBuilder
 from app.message.core.template_engine import TemplateEngine
 from app.message.message_center import MessageCenter
+from app.message.web_store import WebMessageStore
 from app.services.apikey_service import APIKeyService
 from app.utils.config_tools import get_domain
 
@@ -171,8 +172,8 @@ class Message:
 
     # ---------- 核心发送（保留在 Facade 以兼容外部直接调用） ----------
 
-    def _do_sendmsg(self, client, title, text, image, url, user_id):
-        return self._dispatcher._do_sendmsg(client, title, text, image, url, user_id)
+    def _do_sendmsg(self, client, title, text, image, url, user_id, msg_type=""):
+        return self._dispatcher._do_sendmsg(client, title, text, image, url, user_id, msg_type=msg_type)
 
     def send_channel_msg(
         self,
@@ -182,8 +183,9 @@ class Message:
         image: str | None = None,
         url: str | None = None,
         user_id: str = "",
+        msg_type: str = "",
     ) -> bool:
-        return self._dispatcher.send_channel_msg(channel, title, text, image, url, user_id)
+        return self._dispatcher.send_channel_msg(channel, title, text, image, url, user_id, msg_type=msg_type)
 
     def send_channel_list_msg(self, channel: Any, title: str, medias: list, user_id: str = "") -> bool:
         return self._dispatcher.send_channel_list_msg(channel, title, medias, user_id)
@@ -233,7 +235,7 @@ class Message:
         self._builder.send_subscribe_success_message(in_from, media_info)
 
     def send_rss_finished_message(self, media_info, owner_user_id: int | None = None) -> None:
-        self._builder.send_rss_finished_message(media_info)
+        self._builder.send_rss_finished_message(media_info, owner_user_id=owner_user_id)
 
     def send_site_signin_message(self, msgs: list) -> None:
         self._builder.send_site_signin_message(msgs)
@@ -272,6 +274,10 @@ class Message:
 
     def send_user_statistics_message(self, msgs: list) -> None:
         self._builder.send_user_statistics_message(msgs)
+
+    def recent_web_messages(self, *, user_id: str = "", limit: int = 20) -> list[dict]:
+        """最近的内置 Web 消息，供站点统计去重等只读判断使用."""
+        return WebMessageStore.instance().history(user_id=user_id, limit=limit)
 
     # ---------- 其他委托 ----------
 

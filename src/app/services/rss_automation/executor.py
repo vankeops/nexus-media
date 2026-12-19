@@ -8,8 +8,9 @@ import log
 from app.core.exceptions import RepositoryError, ServiceError
 from app.core.settings import settings
 from app.domain.enums import SearchType, UserRssTaskUseType
-from app.domain.media_type_utils import MediaTypeMapper
-from app.domain.mediatypes import MediaType
+from app.domain.media_ref import media_series_scope_key
+from app.domain.media_type_utils import ProviderMediaTypeMapper
+from app.domain.media_types import ProviderMediaType
 from app.events.bus import EventBus
 from app.events.constants import RSS_AUTO_SUBSCRIBE_REQUESTED
 from app.events.payloads import RssAutoSubscribeRequestedPayload
@@ -54,7 +55,7 @@ def _check_task_rss(service, taskid: int | None, event_bus: EventBus | None = No
                 year = year[:4]
             mediatype = res.get("type")
             if mediatype:
-                mediatype = MediaType.from_string(mediatype)
+                mediatype = ProviderMediaType.from_value(mediatype)
 
             log.info(f"[RssTaskService]开始处理：{title}")
 
@@ -71,10 +72,10 @@ def _check_task_rss(service, taskid: int | None, event_bus: EventBus | None = No
                     if not media_info:
                         log.warn(f"[RssTaskService]{title} 识别媒体信息出错！")
                         continue
-                    if not media_info.tmdb_info:
+                    if not media_info.provider_data:
                         log.info(f"[RssTaskService]{title} 识别为 {media_info.get_name()} 未匹配到媒体信息")
                         continue
-                    if media_info.type == MediaType.MOVIE:
+                    if media_info.type == ProviderMediaType.MOVIE:
                         exist_flag, no_exists, _ = service.downloader.check_exists_medias(
                             meta_info=media_info, no_exists=no_exists
                         )
@@ -86,14 +87,14 @@ def _check_task_rss(service, taskid: int | None, event_bus: EventBus | None = No
                             meta_info=media_info, no_exists=no_exists
                         )
                         if exist_flag:
-                            if not no_exists or not no_exists.get(media_info.tmdb_id):
+                            if not no_exists or not no_exists.get(media_series_scope_key(media_info)):
                                 log.info(
                                     f"[RssTaskService]电视剧 {media_info.get_title_string()} "
                                     f"{media_info.get_season_episode_string()} 已存在"
                                 )
                             continue
-                        if no_exists.get(media_info.tmdb_id):
-                            missing = no_exists.get(media_info.tmdb_id)
+                        if no_exists.get(media_series_scope_key(media_info)):
+                            missing = no_exists.get(media_series_scope_key(media_info))
                             log.info(f"[RssTaskService]{media_info.get_title_string()} 缺失季集：{missing}")
                 media_info.set_torrent_info(
                     size=size, page_url=page_url, site=taskinfo.get("name"), enclosure=enclosure
@@ -116,11 +117,21 @@ def _check_task_rss(service, taskid: int | None, event_bus: EventBus | None = No
                             f"[RssTaskService]{title} 识别为 {media_info.get_title_string()} "
                             f"{media_info.get_season_episode_string()} 匹配成功"
                         )
-                        if not media_info.tmdb_info:
-                            media_info.set_tmdb_info(
-                                service.media.get_tmdb_info(mtype=media_info.type, tmdbid=media_info.tmdb_id)
-                            )
-                        if media_info.type != MediaType.MOVIE:
+                        if not media_info.provider_data and getattr(service, "metadata_gateway", None):
+                            ref = media_info.get_media_ref()
+                            if ref is not None:
+                                media_info.set_provider_data(
+                                    service.metadata_gateway.details(
+                                        ref.provider, ref.external_id, media_type=media_info.type
+                                    )
+                                )
+                            elif media_info.tmdb_id:
+                                media_info.set_provider_data(
+                                    service.metadata_gateway.details(
+                                        "tmdb", media_info.tmdb_id, media_type=media_info.type
+                                    )
+                                )
+                        if media_info.type != ProviderMediaType.MOVIE:
                             service.config_repo.insert_userrss_mediainfos(taskid, media_info)
                     else:
                         log.info(f"[RssTaskService]{title}  匹配成功")
@@ -140,7 +151,7 @@ def _check_task_rss(service, taskid: int | None, event_bus: EventBus | None = No
                     log.info(f"[RssTaskService]{match_msg}")
                     continue
                 if service.rss_repo.check_rss_history(
-                    type_str=MediaTypeMapper.to_tmdb(media_info.type),  # type: ignore[reportArgumentType]
+                    type_str=ProviderMediaTypeMapper.to_tmdb(media_info.type),  # type: ignore[reportArgumentType]
                     name=media_info.title,
                     year=media_info.year,
                     season=media_info.get_season_string(),
@@ -156,7 +167,7 @@ def _check_task_rss(service, taskid: int | None, event_bus: EventBus | None = No
                     res_num = res_num + 1
             else:
                 continue
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             ExceptionUtils.exception_traceback(e, "处理RSS任务时发生错误")
@@ -239,7 +250,7 @@ def _parse_userrss_result(service, taskinfo: dict[str, Any]) -> list[dict[str, A
             continue
         try:
             JsonUtils.loads(rss_parser.get("format"))
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e:
             ExceptionUtils.exception_traceback(e, f"任务 {task_name} 配置解析器 {parser_name} JSON格式错误")
@@ -250,7 +261,7 @@ def _parse_userrss_result(service, taskinfo: dict[str, Any]) -> list[dict[str, A
             _dict = {"TMDBKEY": settings.get("app").get("rmt_tmdbkey")}
             try:
                 param_url = rss_parser.get("params").format(**_dict)
-            except (ServiceError, RepositoryError):
+            except ServiceError, RepositoryError:
                 raise
             except Exception as e:
                 ExceptionUtils.exception_traceback(e, f"任务 {task_name} 配置解析器 {parser_name} 附加参数不合法")
@@ -266,7 +277,7 @@ def _parse_userrss_result(service, taskinfo: dict[str, Any]) -> list[dict[str, A
                 config=HttpClientConfig(proxy_url=proxy_url),
                 rate_limiter=rate_limiter_engine,
             ).get(rss_url)
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as e2:
             ExceptionUtils.exception_traceback(e2, f"请求RSS地址 {rss_url} 失败")
@@ -274,7 +285,7 @@ def _parse_userrss_result(service, taskinfo: dict[str, Any]) -> list[dict[str, A
         try:
             items = RssParserEngine.parse_items(rss_parser, ret.text, i + 1)
             rss_result.extend(items)
-        except (ServiceError, RepositoryError):
+        except ServiceError, RepositoryError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err, f"任务 {task_name} RSS报文解析失败")

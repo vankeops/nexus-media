@@ -15,15 +15,16 @@
 - site.py: 站点统计模型
 - transfer.py: 转移相关模型
 - indexer.py: 索引器统计模型
-- plugin.py: 插件历史和TMDB黑名单
+- plugin.py: 插件历史和识别黑名单
 - media_sync.py: 媒体同步模型
 - search.py: 搜索结果模型
-- sync.py: 同步历史模型
 - system.py: 系统字典模型
 """
 
 # 从新的子模块导入所有模型，保持向后兼容
 from app.db.models import (
+    AGENTPENDINGACTION,
+    AGENTTURN,
     # 配置
     CONFIGFILTERGROUP,
     CONFIGFILTERRULES,
@@ -41,11 +42,11 @@ from app.db.models import (
     DOWNLOADSETTING,
     # 索引器
     INDEXERSTATISTICS,
-    # 媒体同步
     MEDIASYNCITEMS,
     MEDIASYNCSTATISTIC,
     # 消息
     MESSAGECLIENT,
+    METADATABLACKLIST,
     # 插件
     PLUGINHISTORY,
     # 搜索
@@ -58,24 +59,25 @@ from app.db.models import (
     SITESTATISTICSHISTORY,
     SITEUSERINFOSTATS,
     SITEUSERSEEDINGINFO,
-    # 同步
-    SYNCHISTORY,
     # 系统
     SYSTEMDICT,
-    TMDBBLACKLIST,
     TORRENTREMOVETASK,
+    TRANSFEREVENT,
     # 转移
-    TRANSFERBLACKLIST,
-    TRANSFERHISTORY,
+    TRANSFERLEDGER,
     TRANSFERUNKNOWN,
     USERRSSTASKHISTORY,
     # 基础
     Base,
     BaseMedia,
     # RSS
+    CustomRssSource,
+    # 媒体同步
+    MediaLibraryRoute,
     SubscribeHistory,
     SubscribeMovies,
     SubscribeTorrents,
+    SubscribeTvEpisodeItem,
     SubscribeTvEpisodes,
     SubscribeTvs,
 )
@@ -85,6 +87,8 @@ __all__ = [
     # 基础
     "Base",
     "BaseMedia",
+    "AGENTPENDINGACTION",
+    "AGENTTURN",
     # 配置
     "CONFIGFILTERGROUP",
     "CONFIGFILTERRULES",
@@ -103,10 +107,12 @@ __all__ = [
     # 消息
     "MESSAGECLIENT",
     # RSS
+    "CustomRssSource",
     "SubscribeHistory",
     "SubscribeMovies",
     "SubscribeTorrents",
     "SubscribeTvs",
+    "SubscribeTvEpisodeItem",
     "SubscribeTvEpisodes",
     # 刷流
     "SITEBRUSHTASK",
@@ -117,23 +123,22 @@ __all__ = [
     "SITEFAVICON",
     "SITEUSERSEEDINGINFO",
     # 转移
-    "TRANSFERBLACKLIST",
-    "TRANSFERHISTORY",
+    "TRANSFERLEDGER",
+    "TRANSFEREVENT",
     "TRANSFERUNKNOWN",
     # 索引器
     "INDEXERSTATISTICS",
     # 插件
     "PLUGINHISTORY",
-    "TMDBBLACKLIST",
+    "METADATABLACKLIST",
     "TORRENTREMOVETASK",
     "USERRSSTASKHISTORY",
     # 媒体同步
+    "MediaLibraryRoute",
     "MEDIASYNCITEMS",
     "MEDIASYNCSTATISTIC",
     # 搜索
     "SEARCHRESULTINFO",
-    # 同步
-    "SYNCHISTORY",
     # 系统
     "SYSTEMDICT",
 ]

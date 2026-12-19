@@ -6,16 +6,21 @@ System Router — FastAPI 迁移
 import asyncio
 import json
 import os
+import re
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
+from urllib.parse import unquote, urlsplit
 
-from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 import log
 from api.deps import (
+    get_app_context,
     get_backup_restore_service,
     get_config_reloader,
     get_config_service,
@@ -31,7 +36,6 @@ from api.deps import (
     get_system_config_service,
     get_system_info_service,
     get_system_lifecycle_service,
-    get_system_scheduler_service,
     get_thread_executor,
     get_user_manage_service,
     get_web_search_service,
@@ -46,17 +50,19 @@ from app.agent.providers.openai import OpenAIProvider
 from app.core.error_codes import ErrorCode
 from app.core.exceptions import AuthError, DomainError, PermissionDenied, ResourceNotFoundError, ServiceError
 from app.core.root_path import get_project_root
-from app.core.system_config import SystemConfig
+from app.core.settings import settings
 from app.domain.enums import SystemConfigKey
 from app.indexer.registry import get_all_clients as get_all_indexers
 from app.infrastructure.cache_system import TokenCache
 from app.infrastructure.cache_system.manager import get_cache_manager
 from app.infrastructure.progress import ProgressTracker
 from app.infrastructure.security import generate_password_hash
+from app.infrastructure.system_config import SystemConfig
 from app.infrastructure.temp import temp_manager
 from app.mediaserver.registry import get_all_clients as get_all_mediaservers
 from app.message.registry import get_all_clients
 from app.message.switches import MESSAGE_SWITCHES
+from app.message.template_registry import message_template_registry
 from app.message.templates import DEFAULT_MESSAGE_TEMPLATES
 from app.schemas.auth import UserContext
 from app.schemas.common import CommonResponse
@@ -65,6 +71,7 @@ from app.services.config_reloader import ConfigReloader
 from app.services.indexer_service import IndexerService
 from app.services.log_search_service import LogSearchService
 from app.services.log_streaming_service import LogStreamingService
+from app.services.metadata_permissions import can_use_private_metadata
 from app.services.site_config_updater import SiteConfigUpdater
 from app.services.system.config import IndexerConfigService
 from app.services.system.lifecycle import SystemLifecycleService
@@ -72,7 +79,6 @@ from app.services.system_service import (
     MessageClientService,
     MessageSenderService,
     SystemInfoService,
-    get_commands,
     restart_server,
 )
 from app.services.system_service import (
@@ -130,13 +136,22 @@ class SearchRequest(BaseModel):
     search_word: str | None = None
     unident: bool | None = None
     filters: dict | None = None
-    tmdbid: str | int | None = None
+    metadata_ref: str | None = None
+    anchor_provider: str | None = None
+    anchor_external_id: str | None = None
+    identity_id: str | None = None
+    content_profile: str | None = None
     media_type: str | None = None
 
 
 class SystemConfigRequest(BaseModel):
     key: str | None = None
     value: str | None = None
+
+
+class AppearanceBackgroundRequest(BaseModel):
+    url: str
+    device: Literal["desktop", "mobile"] = "desktop"
 
 
 class ScraperConfigRequest(BaseModel):
@@ -212,9 +227,164 @@ def _extract_data(payload: BaseModel) -> dict:
     return d
 
 
+_APPEARANCE_BACKGROUND_KEY = "appearance.background"
+_APPEARANCE_BACKGROUND_MAX_BYTES = 10 * 1024 * 1024
+_APPEARANCE_FILE_RE = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|webp)$")
+_APPEARANCE_FILE_PREFIX = "/api/system/appearance/background/file/"
+_APPEARANCE_IMAGE_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+
+
+def _empty_appearance_slot() -> dict[str, str | None]:
+    return {"url": None, "source": None, "updated_at": None}
+
+
+def _normalize_appearance_slot(value: object) -> dict[str, str | None]:
+    if not isinstance(value, dict) or not value.get("url"):
+        return _empty_appearance_slot()
+    url = str(value["url"])
+    if url.startswith("/static/backgrounds/"):
+        url = _APPEARANCE_FILE_PREFIX + url.rsplit("/", 1)[-1]
+    return {
+        "url": url,
+        "source": str(value.get("source") or "url"),
+        "updated_at": str(value.get("updated_at") or "") or None,
+    }
+
+
+def _appearance_background_data(cfg: SystemConfig) -> dict[str, dict[str, str | None]]:
+    saved = cfg.get(_APPEARANCE_BACKGROUND_KEY)
+    if isinstance(saved, dict) and saved.get("url"):
+        return {"desktop": _normalize_appearance_slot(saved), "mobile": _empty_appearance_slot()}
+    if not isinstance(saved, dict):
+        saved = {}
+    return {
+        "desktop": _normalize_appearance_slot(saved.get("desktop")),
+        "mobile": _normalize_appearance_slot(saved.get("mobile")),
+    }
+
+
+def _save_appearance_background(
+    cfg: SystemConfig,
+    url: str,
+    source: str,
+    device: Literal["desktop", "mobile"],
+) -> dict[str, dict[str, str | None]]:
+    value = _appearance_background_data(cfg)
+    value[device] = {
+        "url": url,
+        "source": source,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    cfg.set(_APPEARANCE_BACKGROUND_KEY, value)
+    return value
+
+
+def _normalize_appearance_url(raw_url: str) -> str | None:
+    url = raw_url.strip()
+    if not url or len(url) > 2048 or "\\" in url:
+        return None
+    parsed = urlsplit(url)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return url
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith(("/static/", "/img/", _APPEARANCE_FILE_PREFIX)):
+        return None
+    if any(part in {".", ".."} for part in unquote(parsed.path).split("/")):
+        return None
+    return url
+
+
+def _appearance_image_extension(content: bytes, content_type: str | None) -> str | None:
+    mime = (content_type or "").split(";", maxsplit=1)[0].strip().lower()
+    extension = _APPEARANCE_IMAGE_TYPES.get(mime)
+    if extension == ".jpg" and content.startswith(b"\xff\xd8\xff"):
+        return extension
+    if extension == ".png" and content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return extension
+    if extension == ".webp" and content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return extension
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Router Endpoints
 # ---------------------------------------------------------------------------
+
+
+@router.get("/appearance/background", response_model=CommonResponse, summary="获取应用背景海报")
+def get_appearance_background(
+    _current_user: UserContext = Depends(get_current_user),
+    cfg: SystemConfig = Depends(get_system_config_service),
+):
+    return success(data=_appearance_background_data(cfg))
+
+
+@router.post("/appearance/background", response_model=CommonResponse, summary="保存应用背景海报 URL")
+def save_appearance_background(
+    req: AppearanceBackgroundRequest,
+    _current_user: UserContext = Depends(require_permission("setting:update")),
+    cfg: SystemConfig = Depends(get_system_config_service),
+):
+    url = _normalize_appearance_url(req.url)
+    if not url:
+        return fail(code=ErrorCode.PARAM_VALIDATION_FAILED, msg="请输入有效的 HTTP(S)、/static 或 /img 图片地址")
+    return success(data=_save_appearance_background(cfg, url, "url", req.device), message="背景海报已保存")
+
+
+@router.post("/appearance/background/upload", response_model=CommonResponse, summary="上传应用背景海报")
+async def upload_appearance_background(
+    file: UploadFile = File(...),
+    device: Literal["desktop", "mobile"] = Form("desktop"),
+    _current_user: UserContext = Depends(require_permission("setting:update")),
+    cfg: SystemConfig = Depends(get_system_config_service),
+):
+    content = await file.read(_APPEARANCE_BACKGROUND_MAX_BYTES + 1)
+    await file.close()
+    if len(content) > _APPEARANCE_BACKGROUND_MAX_BYTES:
+        return fail(code=ErrorCode.PARAM_VALIDATION_FAILED, msg="背景图片不能超过 10MB")
+    if not content:
+        return fail(code=ErrorCode.PARAM_VALIDATION_FAILED, msg="上传图片不能为空")
+    extension = _appearance_image_extension(content, file.content_type)
+    if not extension:
+        return fail(code=ErrorCode.PARAM_VALIDATION_FAILED, msg="仅支持 JPG、PNG 或 WebP 图片")
+
+    background_dir = Path(settings.data_path) / "static" / "backgrounds"
+    try:
+        background_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{uuid.uuid4().hex}{extension}"
+        (background_dir / filename).write_bytes(content)
+    except OSError as exc:
+        log.error(f"保存应用背景图片失败: {exc}")
+        return fail(code=ErrorCode.FILE_OPERATION_FAILED, msg="背景图片保存失败")
+    return success(
+        data=_save_appearance_background(cfg, f"{_APPEARANCE_FILE_PREFIX}{filename}", "upload", device),
+        message="背景海报上传成功",
+    )
+
+
+@router.get("/appearance/background/file/{filename}", summary="读取应用背景海报文件")
+def get_appearance_background_file(filename: str):
+    if not _APPEARANCE_FILE_RE.fullmatch(filename):
+        raise HTTPException(status_code=404)
+    path = Path(settings.data_path) / "static" / "backgrounds" / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404)
+    return FileResponse(path)
+
+
+@router.delete("/appearance/background", response_model=CommonResponse, summary="清除应用背景海报")
+def clear_appearance_background(
+    device: Literal["desktop", "mobile"] = "desktop",
+    _current_user: UserContext = Depends(require_permission("setting:update")),
+    cfg: SystemConfig = Depends(get_system_config_service),
+):
+    value = _appearance_background_data(cfg)
+    value[device] = _empty_appearance_slot()
+    cfg.set(_APPEARANCE_BACKGROUND_KEY, value)
+    return success(data=value, message="背景海报已清除")
 
 
 @router.post("/info", response_model=CommonResponse, summary="获取系统基本信息")
@@ -323,6 +493,26 @@ def get_message_client_default_templates(
     return success(data=DEFAULT_MESSAGE_TEMPLATES)
 
 
+@router.get(
+    "/message_clients/templates/profiles",
+    response_model=CommonResponse,
+    summary="获取插件内容画像消息模板",
+)
+def get_message_client_profile_templates(
+    current_user: UserContext = Depends(require_permission("setting:update")),
+):
+    """获取插件注入的画像模板；客户端可用 profile:msg_type 覆盖."""
+    return success(data={"profiles": message_template_registry.list_profiles()})
+
+
+@router.get("/net_test/targets", response_model=CommonResponse, summary="网络连通性测试目标")
+def net_test_targets(
+    current_user: UserContext = Depends(require_any_permission("setting:view", "setting:update")),
+    svc=Depends(get_net_test_service),
+):
+    return success(data=svc.targets())
+
+
 @router.post("/net_test", response_model=CommonResponse, summary="网络连通性测试")
 def net_test(
     req: NetTestRequest,
@@ -363,12 +553,44 @@ def restart(
 def backup(
     current_user: UserContext = Depends(require_permission("setting:update")),
 ):
-    """备份配置文件"""
+    """备份配置文件（同步接口，保留兼容）"""
 
     zip_file = do_backup()
     if not zip_file:
         return fail(msg="创建备份失败")
     return FileResponse(zip_file, filename=os.path.basename(zip_file))
+
+
+@router.post("/backup/start", response_model=CommonResponse, summary="创建后台备份任务")
+def start_backup(
+    current_user: UserContext = Depends(require_permission("setting:update")),
+    svc=Depends(get_backup_restore_service),
+):
+    return success(data=svc.start_backup())
+
+
+@router.get("/backup/tasks/{task_id}", response_model=CommonResponse, summary="查询备份恢复任务")
+def get_backup_task(
+    task_id: str,
+    current_user: UserContext = Depends(require_permission("setting:update")),
+    svc=Depends(get_backup_restore_service),
+):
+    task = svc.get_task(task_id)
+    if not task:
+        return fail(msg="任务不存在或已过期")
+    return success(data=task)
+
+
+@router.get("/backup/download/{task_id}", summary="下载后台备份文件")
+def download_backup(
+    task_id: str,
+    current_user: UserContext = Depends(require_permission("setting:update")),
+    svc=Depends(get_backup_restore_service),
+):
+    path = svc.get_backup_file(task_id)
+    if not path:
+        return fail(msg="备份文件尚未生成")
+    return FileResponse(path, filename=path.name)
 
 
 @router.post("/backup/upload", response_model=CommonResponse, summary="上传备份文件")
@@ -378,7 +600,7 @@ async def backup_upload(
 ):
     """上传备份文件"""
     try:
-        file_path = Path(temp_manager.get_temp_path()) / (file.filename or "")
+        file_path = Path(temp_manager.get_temp_path()) / Path(file.filename or "").name
         contents = await file.read()
         with open(file_path, "wb") as f:
             f.write(contents)
@@ -389,17 +611,30 @@ async def backup_upload(
         return fail(msg=str(e))
 
 
-@router.post("/backup/restore", response_model=CommonResponse, summary="恢复备份")
+@router.post("/backup/restore", response_model=CommonResponse, summary="恢复备份（同步接口，保留兼容）")
 def restory_backup(
     req: BackupRequest,
     current_user: UserContext = Depends(require_permission("setting:update")),
     svc=Depends(get_backup_restore_service),
 ):
     filename = req.file_name
+    if not filename:
+        return fail(msg="文件不存在")
     result = svc.restore_from_backup(filename)
     if result.success:
         return success(data=[], message=result.message)
     return fail(msg=result.message)
+
+
+@router.post("/backup/restore/start", response_model=CommonResponse, summary="创建后台恢复任务")
+def start_restore_backup(
+    req: BackupRequest,
+    current_user: UserContext = Depends(require_permission("setting:update")),
+    svc=Depends(get_backup_restore_service),
+):
+    if not req.file_name:
+        return fail(msg="请先上传备份文件")
+    return success(data=svc.start_restore(req.file_name))
 
 
 @router.post("/indexers", response_model=CommonResponse, summary="获取索引器配置信息")
@@ -533,14 +768,38 @@ def save_mediaserver_config(
     return fail(msg=result.msg)
 
 
+@router.post("/mediaservers/delete", response_model=CommonResponse, summary="删除媒体服务器实例")
+def delete_mediaserver(
+    req: dict,
+    current_user: UserContext = Depends(require_permission("setting:update")),
+    svc=Depends(get_media_server_config_service),
+):
+    result = svc.delete_config(int(req.get("id") or 0))
+    if result.success:
+        return success()
+    return fail(msg=result.msg)
+
+
+@router.post("/mediaservers/default", response_model=CommonResponse, summary="设置默认媒体服务器")
+def set_default_mediaserver(
+    req: dict,
+    current_user: UserContext = Depends(require_permission("setting:update")),
+    svc=Depends(get_media_server_config_service),
+):
+    result = svc.set_default(int(req.get("id") or 0))
+    if result.success:
+        return success()
+    return fail(msg=result.msg)
+
+
 @router.post("/scheduler/run", response_model=CommonResponse, summary="运行定时任务")
 def sch(
     req: SchedulerRequest,
     current_user: UserContext = Depends(require_permission("setting:update")),
-    svc=Depends(get_system_scheduler_service),
+    svc=Depends(get_system_lifecycle_service),
 ):
     try:
-        msg = svc.start_service(item=req.item)
+        msg = svc.run_scheduler_command(req.item)
         return success(data={"msg": msg, "item": req.item})
     except ResourceNotFoundError as e:
         return fail(msg=e.message)
@@ -556,6 +815,14 @@ def search(
     """
     WEB资源搜索（后台执行，前端轮询进度和结果）
     """
+    filters = req.filters or {}
+    if not can_use_private_metadata(
+        current_user,
+        provider=req.anchor_provider or filters.get("metadata_source"),
+        metadata_ref=req.metadata_ref,
+        content_profile=req.content_profile or filters.get("content_profile"),
+    ):
+        return fail(code=ErrorCode.PERMISSION_DENIED, msg="无权使用该内容画像或元数据来源")
     session_id = str(uuid.uuid4())
     TokenCache.delete("search")
     TokenCache.set(f"search_session:{current_user.user_id}", session_id, ttl=1800)
@@ -566,7 +833,11 @@ def search(
         search_word=search_word,
         ident_flag=ident_flag,
         filters=req.filters,
-        tmdbid=req.tmdbid,
+        metadata_ref=req.metadata_ref,
+        anchor_provider=req.anchor_provider,
+        anchor_external_id=req.anchor_external_id,
+        identity_id=req.identity_id,
+        content_profile=req.content_profile,
         media_type=req.media_type,
         session_id=session_id,
         user_id=current_user.user_id,
@@ -580,27 +851,45 @@ async def search_progress(session_id: str):
 
     async def event_stream():
         tracker = ProgressTracker()
-        last_val = -1
+        last_sig = None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 600
         missing_since: float | None = None
+        last_progress_at = loop.time()
+        # 进度长时间不变化（线程丢失/旧会话）时主动收尾，避免前端永久停在 0%。
+        stale_after = 120.0
         while loop.time() < deadline:
             detail = tracker.get_process(f"search:{session_id}")
             if not detail:
                 # 会话无进度记录：后端重启后内存进度已清空，或会话早已结束。
-                # 宽限 3s 覆盖“SSE 先于搜索任务启动”的竞态，超时关闭流让前端回源已持久化的结果
+                # 搜索任务可能排在订阅任务后面；宽限 10s 兼顾进度连接与旧会话快速关闭。
                 now = loop.time()
                 if missing_since is None:
                     missing_since = now
-                elif now - missing_since > 3:
+                elif now - missing_since > 2:
+                    # 服务重启后内存进度丢失；旧会话不应把前端锁在 0%，直接结束等待。
+                    payload = {"value": 100, "text": "搜索任务已结束", "enable": False}
+                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     break
                 await asyncio.sleep(0.3)
                 continue
             missing_since = None
             val = detail.get("value", 0)
-            if val != last_val:
-                last_val = val
+            signature = (
+                val,
+                detail.get("text", ""),
+                json.dumps(detail.get("sites"), ensure_ascii=False, sort_keys=True),
+                json.dumps(detail.get("target"), ensure_ascii=False, sort_keys=True),
+            )
+            now = loop.time()
+            if signature != last_sig:
+                last_sig = signature
+                last_progress_at = now
                 yield f"data: {json.dumps(detail, ensure_ascii=False)}\n\n"
+            elif now - last_progress_at > stale_after:
+                payload = {"value": 100, "text": "搜索进度长时间未更新，已结束", "enable": False}
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                break
             # 已结束（enable=False 且 value>=100）→ 关闭流
             if not detail.get("enable") and val >= 100:
                 break
@@ -644,7 +933,7 @@ def clear_cache(
             return fail(msg=f"缓存不存在: {req.name}")
         return success(message=f"已清理缓存: {req.name}")
     manager.clear_all()
-    return success(message="已清理全部缓存")
+    return success(message="已清理全部业务缓存（保留登录/权限缓存）")
 
 
 def _flatten_config(cfg: dict, prefix: str = "") -> dict:
@@ -659,12 +948,47 @@ def _flatten_config(cfg: dict, prefix: str = "") -> dict:
     return result
 
 
+_MASK = "******"
+_SENSITIVE_KEY_RE = re.compile(
+    r"(password|passwd|secret|token|key$|apikey|cookie|jwt|private[_-]?key|access[_-]?key|bearer|credential)",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_key(key: str | None) -> bool:
+    return bool(_SENSITIVE_KEY_RE.search(key or ""))
+
+
+def _mask_sensitive(flat: dict) -> dict:
+    """对敏感配置值打码，避免只读角色读取密钥；写入时忽略打码值。"""
+    for key in list(flat.keys()):
+        if _is_sensitive_key(key) and flat[key] not in (None, "", [], {}):
+            flat[key] = _MASK
+    return flat
+
+
+def _strip_masked(value):
+    """递归移除等于打码值的字段，避免把 '******' 写回配置。"""
+    if isinstance(value, dict):
+        return {k: _strip_masked(v) for k, v in value.items() if v != _MASK}
+    return value
+
+
+def _config_for_user(flat: dict, user: UserContext) -> dict:
+    """按权限返回配置：只读用户脱敏，可修改配置的用户回显真实密钥。"""
+    if user.is_superadmin or user.has_permission("setting:update"):
+        return flat
+    return _mask_sensitive(flat)
+
+
 @router.post("/config", response_model=CommonResponse, summary="设置系统配置")
 def set_system_config(
     req: SystemConfigRequest,
     current_user: UserContext = Depends(require_permission("setting:update")),
     svc=Depends(get_system_config_service),
 ):
+    if _is_sensitive_key(req.key) and req.value == _MASK:
+        return success()  # 打码占位值不写回
     if svc.set_config(req.key, req.value):
         return success()
     return fail()
@@ -683,7 +1007,7 @@ def get_all_config(
     http_proxy = proxies.get("http") if isinstance(proxies, dict) else None
     if http_proxy:
         flat["app.proxies"] = http_proxy.removeprefix("http://")
-    return success(data=flat)
+    return success(data=_config_for_user(flat, current_user))
 
 
 @router.post("/config/scraper", response_model=CommonResponse, summary="获取刮削配置")
@@ -734,7 +1058,7 @@ def update_config(
     svc=Depends(get_config_update_service),
     reloader: ConfigReloader = Depends(get_config_reloader),
 ):
-    result = svc.update_config(req.data)
+    result = svc.update_config(_strip_masked(req.data))
     if result.success and not result.test_mode:
         reloader.reload()
     if result.success:
@@ -749,7 +1073,7 @@ def list_agent_models(
 ):
     """查询 LLM Provider 支持的模型列表"""
 
-    if not req.api_url or not req.api_key:
+    if not req.api_url or (req.provider_name != "ollama" and not req.api_key):
         return success(data=[])
 
     try:
@@ -760,7 +1084,7 @@ def list_agent_models(
     config = ProviderConfig(
         name=req.provider_name,
         api_url=req.api_url,
-        api_key=req.api_key,
+        api_key=req.api_key or "",
         model="",
     )
 
@@ -847,13 +1171,13 @@ def user_manager(
     return fail(code=ErrorCode.OPERATION_FAILED, success=False, message=result.message or "操作失败")
 
 
-@router.post("/commands", response_model=CommonResponse, summary="获取系统命令列表")
+@router.post("/commands", response_model=CommonResponse, summary="获取可执行调度命令列表")
 def system_commands(
     current_user: UserContext = Depends(require_any_permission("setting:view", "setting:update")),
+    svc=Depends(get_system_lifecycle_service),
 ):
-    """获取系统命令列表"""
-    cmds = get_commands()
-    return success(data=cmds)
+    """获取调度器真实支持的命令，避免展示无法执行的 IM 命令."""
+    return success(data=svc.supported_scheduler_commands())
 
 
 @router.post("/status", response_model=CommonResponse, summary="获取系统状态")
@@ -1059,6 +1383,7 @@ def get_site_config_version():
 def update_site_config(
     user: UserContext = Depends(get_current_user),
     payload: EmptyRequest | None = None,
+    app_context=Depends(get_app_context),
 ):
     """手动触发站点配置更新"""
     if "setting:update" not in user.permissions:
@@ -1068,6 +1393,12 @@ def update_site_config(
         force = bool(payload and payload.data and payload.data.get("force"))
         result = SiteConfigUpdater().update(force=force)
         if result["success"]:
+            # 热重载：在线配置写入用户目录后立即生效，无需重启
+            try:
+                app_context.site_engine.reload()
+                app_context.site_cache.refresh()
+            except Exception as e:  # noqa: BLE001
+                log.warn(f"[System]站点配置更新后重载失败: {e!s}")
             return success(result)
         return fail(msg=result.get("message", ""))
     except (ServiceError, DomainError) as e:

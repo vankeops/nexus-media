@@ -26,6 +26,9 @@ class RBACUserEntity:
     created_at: datetime | None
     updated_at: datetime | None
     roles: list[dict[str, Any]] | None = None
+    totp_secret: str | None = None
+    totp_enabled: int = 0
+    totp_recovery_codes: str | None = None
 
     @classmethod
     def from_orm(cls, orm_model) -> Optional["RBACUserEntity"]:
@@ -51,6 +54,9 @@ class RBACUserEntity:
             created_at=getattr(orm_model, "CREATED_AT", None),
             updated_at=getattr(orm_model, "UPDATED_AT", None),
             roles=roles if roles else None,
+            totp_secret=getattr(orm_model, "TOTP_SECRET", None),
+            totp_enabled=getattr(orm_model, "TOTP_ENABLED", 0) or 0,
+            totp_recovery_codes=getattr(orm_model, "TOTP_RECOVERY_CODES", None),
         )
 
     def __getattr__(self, name: str):
@@ -67,6 +73,7 @@ class RBACUserEntity:
             "nickname": self.nickname,
             "avatar": self.avatar,
             "status": self.status,
+            "totp_enabled": bool(self.totp_enabled),
             "last_login_at": self.last_login_at.strftime("%Y-%m-%d %H:%M:%S") if self.last_login_at else None,
             "last_login_ip": self.last_login_ip,
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
@@ -310,6 +317,10 @@ class RBACUserLoginLogEntity:
     login_ip: str | None
     login_location: str | None
     user_agent: str | None
+    device_type: str | None
+    device_model: str | None
+    os_name: str | None
+    browser: str | None
     login_type: str
     login_status: int
     fail_reason: str | None
@@ -326,6 +337,10 @@ class RBACUserLoginLogEntity:
             login_ip=getattr(orm_model, "LOGIN_IP", None),
             login_location=getattr(orm_model, "LOGIN_LOCATION", None),
             user_agent=getattr(orm_model, "USER_AGENT", None),
+            device_type=getattr(orm_model, "DEVICE_TYPE", None),
+            device_model=getattr(orm_model, "DEVICE_MODEL", None),
+            os_name=getattr(orm_model, "OS_NAME", None),
+            browser=getattr(orm_model, "BROWSER", None),
             login_type=getattr(orm_model, "LOGIN_TYPE", "password"),
             login_status=getattr(orm_model, "LOGIN_STATUS", 1),
             fail_reason=getattr(orm_model, "FAIL_REASON", None),
@@ -345,6 +360,10 @@ class RBACUserLoginLogEntity:
             "username": self.username,
             "login_ip": self.login_ip,
             "login_location": self.login_location,
+            "device_type": self.device_type,
+            "device_model": self.device_model,
+            "os": self.os_name,
+            "browser": self.browser,
             "login_type": self.login_type,
             "login_status": self.login_status,
             "fail_reason": self.fail_reason,

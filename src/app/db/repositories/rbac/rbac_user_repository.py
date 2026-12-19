@@ -66,6 +66,14 @@ class RBACUserRepository(BaseRepository):
             rows = db.query(RBACUser.ID, RBACUser.USERNAME).filter(RBACUser.ID.in_(user_ids)).all()
             return {row[0]: row[1] for row in rows}
 
+    def get_user_avatars_by_ids(self, user_ids: list[int]) -> dict[int, str]:
+        """批量查询用户头像映射（订阅归属展示用）."""
+        if not user_ids:
+            return {}
+        with self.session() as db:
+            rows = db.query(RBACUser.ID, RBACUser.AVATAR).filter(RBACUser.ID.in_(user_ids)).all()
+            return {row[0]: row[1] for row in rows if row[1]}
+
     def get_user_by_username(self, username: str) -> RBACUser | None:
         """
         根据用户名获取用户（不过滤状态，让上层判断）
@@ -177,7 +185,7 @@ class RBACUserRepository(BaseRepository):
         password_hash: str,
         email: str | None = None,
         nickname: str | None = None,
-    ) -> RBACUser:
+    ) -> RBACUser | None:
         """
         创建新用户
 
@@ -229,7 +237,17 @@ class RBACUserRepository(BaseRepository):
             if not user:
                 return False
 
-            allowed_fields = ["USERNAME", "EMAIL", "NICKNAME", "AVATAR", "STATUS", "PASSWORD_HASH"]
+            allowed_fields = [
+                "USERNAME",
+                "EMAIL",
+                "NICKNAME",
+                "AVATAR",
+                "STATUS",
+                "PASSWORD_HASH",
+                "TOTP_SECRET",
+                "TOTP_ENABLED",
+                "TOTP_RECOVERY_CODES",
+            ]
             for key, value in kwargs.items():
                 if key.upper() in allowed_fields:
                     setattr(user, key.upper(), value)

@@ -1,3 +1,4 @@
+import inspect
 import os.path
 import re
 from abc import ABCMeta, abstractmethod
@@ -7,9 +8,31 @@ import log
 from app.downloader.strategy import RemoveStrategy
 from app.schemas.download import Torrent, TorrentStatus
 from app.utils import PathUtils, StringUtils
+from app.utils.concurrency_utils import ConcurrencyUtils
 
 
-class _IDownloadClient(metaclass=ABCMeta):
+class _DownloadClientMeta(ABCMeta):
+    """下载器客户端元类：串行化每个实例的公开 API 调用（见 ConcurrencyUtils）。
+
+    背景：下载器客户端（如 qBittorrent 的 qbittorrentapi.Client、Transmission 的
+    transmission-rpc）内部持有登录会话（Cookie/Token），**不是线程安全**的。
+    多个刷流/停种/删种/监控任务并发调用同一实例会让会话被并发重建/覆盖，
+    导致“登录成功却 403”、任务卡死。此处统一为每个实例的公开方法套用
+    `ConcurrencyUtils.synchronized`（每实例可重入锁），保证同一时刻单线程访问该实例。
+    """
+
+    def __new__(mcls, cls_name, bases, namespace, **kwargs):
+        for attr, value in list(namespace.items()):
+            if attr.startswith("_") or not inspect.isfunction(value):
+                continue
+            # 抽象方法由子类实现（子类那份会被包装），此处跳过
+            if getattr(value, "__isabstractmethod__", False):
+                continue
+            namespace[attr] = ConcurrencyUtils.synchronized(value)
+        return super().__new__(mcls, cls_name, bases, namespace, **kwargs)
+
+
+class _IDownloadClient(metaclass=_DownloadClientMeta):
     client_id = ""
     client_type = ""
     client_name = ""
@@ -114,7 +137,14 @@ class _IDownloadClient(metaclass=ABCMeta):
             if match_path and not replace_flag:
                 continue
             subpath = self._get_content_subpath(torrent) or torrent.name or ""
-            trans_tasks.append({"path": os.path.join(true_path, subpath).replace("\\", "/"), "id": torrent.id})
+            trans_tasks.append(
+                {
+                    "path": os.path.join(true_path, subpath).replace("\\", "/"),
+                    "id": torrent.id,
+                    "name": torrent.name or "",
+                    "tags": list(labels),
+                }
+            )
         if tag_filtered:
             log.debug(f"[{self.client_name}]{self.name} 标签隔离：{tag_filtered} 个种子未包含指定标签：{tag}（已忽略）")
         if no_path:
@@ -271,9 +301,11 @@ class _IDownloadClient(metaclass=ABCMeta):
     @staticmethod
     def get_replace_path(path: str, downloaddir: list | None) -> tuple[str, bool]:
         """对目录路径进行转换"""
-        if not path or not downloaddir:
+        if not path:
             return "", False
         path = os.path.normpath(path)
+        if not downloaddir:
+            return path, False
         for attr in downloaddir:
             save_path = attr.get("save_path")
             if not save_path:
@@ -294,9 +326,14 @@ class _IDownloadClient(metaclass=ABCMeta):
 
     def get_downloading_progress(
         self, ids: list[str] | str | None = None, tag: str | list[str] | None = None
-    ) -> list[dict]:
-        """获取下载进度。子类可覆盖 _format_progress 或 _format_speed 来自定义。"""
-        torrents = self.get_downloading_torrents(ids=ids, tag=tag) or []
+    ) -> list[dict] | None:
+        """获取下载进度。子类可覆盖 _format_progress 或 _format_speed 来自定义。
+
+        查询失败时返回 None（区别于“无任务”的空列表），避免调用方把错误误判为已完成。
+        """
+        torrents = self.get_downloading_torrents(ids=ids, tag=tag)
+        if torrents is None:
+            return None
         return [self._format_progress(t) for t in torrents]
 
     def _format_progress(self, torrent: Torrent) -> dict:
@@ -317,13 +354,20 @@ class _IDownloadClient(metaclass=ABCMeta):
             "category": ", ".join(c) if (c := getattr(torrent, "category", [])) else "",
         }
 
+    @staticmethod
+    def _format_rate(value: float) -> str:
+        text = StringUtils.str_filesize(value)
+        if not text:
+            return "0B/s"
+        return f"{text}/s" if text.endswith("B") else f"{text}B/s"
+
     def _format_speed(self, torrent: Torrent) -> str:
-        dl = StringUtils.str_filesize(torrent.download_speed)
-        ul = StringUtils.str_filesize(torrent.upload_speed)
+        dl = self._format_rate(torrent.download_speed)
+        ul = self._format_rate(torrent.upload_speed)
         if torrent.progress * 100 >= 100:
-            return f"{chr(8595)}{dl}B/s {chr(8593)}{ul}B/s"
+            return f"{chr(8595)}{dl} {chr(8593)}{ul}"
         eta = StringUtils.str_timelong(torrent.eta)
-        return f"{chr(8595)}{dl}B/s {chr(8593)}{ul}B/s {eta}"
+        return f"{chr(8595)}{dl} {chr(8593)}{ul} {eta}"
 
     def get_transfer_statistics(self) -> dict | None:
         """获取下载器实时速率与速度上限；不支持或离线时返回 None"""

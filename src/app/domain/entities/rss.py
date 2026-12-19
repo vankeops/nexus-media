@@ -7,6 +7,9 @@ from dataclasses import dataclass, fields
 from enum import Enum
 from typing import Any, Optional
 
+from app.domain.media_ref import canonical_metadata_ref, is_tmdb_media
+from app.domain.season import episode_number, season_number
+
 
 class SubscribeState(Enum):
     """订阅状态值对象"""
@@ -55,6 +58,16 @@ class SubscribeHistoryEntity:
     finish_time: str
     note: str
     user_id: int | None = None
+    identity_id: str | None = None
+    anchor_provider: str | None = None
+    anchor_external_id: str | None = None
+    content_profile: str | None = None
+    provider: str | None = None
+    metadata_ref: str | None = None
+    metadata_policy: str | None = None
+    naming_profile: str | None = None
+    series_key: str | None = None
+    season_number: int | None = None
 
     @classmethod
     def from_orm(cls, orm_model) -> Optional["SubscribeHistoryEntity"]:
@@ -68,6 +81,7 @@ class SubscribeHistoryEntity:
             year=orm_model.YEAR or "",
             tmdb_id=orm_model.TMDBID or "",
             season=orm_model.SEASON or "",
+            season_number=getattr(orm_model, "SEASON_NUMBER", None) or season_number(orm_model.SEASON),
             image=orm_model.IMAGE or "",
             description=orm_model.DESC or "",
             total=orm_model.TOTAL or 0,
@@ -75,6 +89,15 @@ class SubscribeHistoryEntity:
             finish_time=orm_model.FINISH_TIME or "",
             note=orm_model.NOTE or "",
             user_id=getattr(orm_model, "USER_ID", None),
+            identity_id=getattr(orm_model, "IDENTITY_ID", None),
+            anchor_provider=getattr(orm_model, "ANCHOR_PROVIDER", None),
+            anchor_external_id=getattr(orm_model, "ANCHOR_EXTERNAL_ID", None),
+            content_profile=getattr(orm_model, "CONTENT_PROFILE", None),
+            provider=getattr(orm_model, "PROVIDER", None),
+            metadata_ref=getattr(orm_model, "METADATA_REF", None),
+            metadata_policy=getattr(orm_model, "METADATA_POLICY", None),
+            naming_profile=getattr(orm_model, "NAMING_PROFILE", None),
+            series_key=getattr(orm_model, "SERIES_KEY", None),
         )
 
     # 从 ORM 列名到 dataclass 字段名的映射
@@ -100,14 +123,24 @@ class SubscribeHistoryEntity:
             "rssid": self.subscribe_id,
             "name": self.name,
             "year": self.year,
-            "tmdbid": self.tmdb_id,
+            "tmdbid": self.tmdb_id if is_tmdb_media(self) else "",
             "season": self.season,
+            "season_number": self.season_number,
             "image": self.image,
             "desc": self.description,
             "total": self.total,
             "start": self.start,
             "finish_time": self.finish_time,
             "note": self.note,
+            "identity_id": self.identity_id,
+            "anchor_provider": self.anchor_provider,
+            "anchor_external_id": self.anchor_external_id,
+            "content_profile": self.content_profile,
+            "provider": self.provider,
+            "metadata_ref": canonical_metadata_ref(self),
+            "metadata_policy": self.metadata_policy,
+            "naming_profile": self.naming_profile,
+            "series_key": self.series_key,
         }
 
 
@@ -140,6 +173,16 @@ class SubscribeMovieEntity:
     add_date: str = ""
     filter_free: bool = False
     user_id: int | None = None
+    identity_id: str | None = None
+    anchor_provider: str | None = None
+    anchor_external_id: str | None = None
+    content_profile: str | None = None
+    provider: str | None = None
+    metadata_ref: str | None = None
+    metadata_policy: str | None = None
+    naming_profile: str | None = None
+    series_key: str | None = None
+    season_number: int | None = None
 
     @property
     def state_enum(self) -> SubscribeState:
@@ -239,6 +282,15 @@ class SubscribeMovieEntity:
             note=orm_model.NOTE or "",
             add_date=getattr(orm_model, "ADD_DATE", None) or "",
             user_id=getattr(orm_model, "USER_ID", None),
+            identity_id=getattr(orm_model, "IDENTITY_ID", None),
+            anchor_provider=getattr(orm_model, "ANCHOR_PROVIDER", None),
+            anchor_external_id=getattr(orm_model, "ANCHOR_EXTERNAL_ID", None),
+            content_profile=getattr(orm_model, "CONTENT_PROFILE", None),
+            provider=getattr(orm_model, "PROVIDER", None),
+            metadata_ref=getattr(orm_model, "METADATA_REF", None),
+            metadata_policy=getattr(orm_model, "METADATA_POLICY", None),
+            naming_profile=getattr(orm_model, "NAMING_PROFILE", None),
+            series_key=getattr(orm_model, "SERIES_KEY", None),
         )
 
     # 从 ORM 列名到 dataclass 字段名的映射
@@ -264,7 +316,7 @@ class SubscribeMovieEntity:
             "name": self.name,
             "year": self.year,
             "keyword": self.keyword,
-            "tmdbid": self.tmdb_id,
+            "tmdbid": self.tmdb_id if is_tmdb_media(self) else "",
             "image": self.image,
             "rss_sites": self.subscribe_sites,
             "search_sites": self.search_sites,
@@ -283,6 +335,15 @@ class SubscribeMovieEntity:
             "state": self.state,
             "desc": self.description,
             "note": self.note,
+            "identity_id": self.identity_id,
+            "anchor_provider": self.anchor_provider,
+            "anchor_external_id": self.anchor_external_id,
+            "content_profile": self.content_profile,
+            "provider": self.provider,
+            "metadata_ref": canonical_metadata_ref(self),
+            "metadata_policy": self.metadata_policy,
+            "naming_profile": self.naming_profile,
+            "series_key": self.series_key,
         }
 
 
@@ -298,6 +359,9 @@ class SubscribeTorrentEntity:
     year: str
     season: str
     episode: str
+    season_number: int | None = None
+    episode_number: int | None = None
+    episode_end: int | None = None
 
     @classmethod
     def from_orm(cls, orm_model) -> Optional["SubscribeTorrentEntity"]:
@@ -312,6 +376,9 @@ class SubscribeTorrentEntity:
             year=orm_model.YEAR or "",
             season=orm_model.SEASON or "",
             episode=orm_model.EPISODE or "",
+            season_number=getattr(orm_model, "SEASON_NUMBER", None) or season_number(orm_model.SEASON),
+            episode_number=getattr(orm_model, "EPISODE_NUMBER", None) or episode_number(orm_model.EPISODE),
+            episode_end=getattr(orm_model, "EPISODE_END", None),
         )
 
     # 从 ORM 列名到 dataclass 字段名的映射
@@ -338,6 +405,9 @@ class SubscribeTorrentEntity:
             "year": self.year,
             "season": self.season,
             "episode": self.episode,
+            "season_number": self.season_number,
+            "episode_number": self.episode_number,
+            "episode_end": self.episode_end,
         }
 
 
@@ -375,6 +445,16 @@ class SubscribeTvEntity:
     add_date: str = ""
     filter_free: bool = False
     user_id: int | None = None
+    identity_id: str | None = None
+    anchor_provider: str | None = None
+    anchor_external_id: str | None = None
+    content_profile: str | None = None
+    provider: str | None = None
+    metadata_ref: str | None = None
+    metadata_policy: str | None = None
+    naming_profile: str | None = None
+    series_key: str | None = None
+    season_number: int | None = None
 
     @property
     def state_enum(self) -> SubscribeState:
@@ -469,6 +549,7 @@ class SubscribeTvEntity:
             year=orm_model.YEAR or "",
             keyword=orm_model.KEYWORD or "",
             season=orm_model.SEASON or "",
+            season_number=getattr(orm_model, "SEASON_NUMBER", None) or season_number(orm_model.SEASON),
             tmdb_id=orm_model.TMDBID or "",
             image=orm_model.IMAGE or "",
             subscribe_sites=orm_model.RSS_SITES or "",
@@ -494,6 +575,15 @@ class SubscribeTvEntity:
             note=orm_model.NOTE or "",
             add_date=getattr(orm_model, "ADD_DATE", None) or "",
             user_id=getattr(orm_model, "USER_ID", None),
+            identity_id=getattr(orm_model, "IDENTITY_ID", None),
+            anchor_provider=getattr(orm_model, "ANCHOR_PROVIDER", None),
+            anchor_external_id=getattr(orm_model, "ANCHOR_EXTERNAL_ID", None),
+            content_profile=getattr(orm_model, "CONTENT_PROFILE", None),
+            provider=getattr(orm_model, "PROVIDER", None),
+            metadata_ref=getattr(orm_model, "METADATA_REF", None),
+            metadata_policy=getattr(orm_model, "METADATA_POLICY", None),
+            naming_profile=getattr(orm_model, "NAMING_PROFILE", None),
+            series_key=getattr(orm_model, "SERIES_KEY", None),
         )
 
     # 从 ORM 列名到 dataclass 字段名的映射
@@ -520,7 +610,8 @@ class SubscribeTvEntity:
             "year": self.year,
             "keyword": self.keyword,
             "season": self.season,
-            "tmdbid": self.tmdb_id,
+            "season_number": self.season_number,
+            "tmdbid": self.tmdb_id if is_tmdb_media(self) else "",
             "image": self.image,
             "rss_sites": self.subscribe_sites,
             "search_sites": self.search_sites,
@@ -543,6 +634,15 @@ class SubscribeTvEntity:
             "state": self.state,
             "desc": self.description,
             "note": self.note,
+            "identity_id": self.identity_id,
+            "anchor_provider": self.anchor_provider,
+            "anchor_external_id": self.anchor_external_id,
+            "content_profile": self.content_profile,
+            "provider": self.provider,
+            "metadata_ref": canonical_metadata_ref(self),
+            "metadata_policy": self.metadata_policy,
+            "naming_profile": self.naming_profile,
+            "series_key": self.series_key,
         }
 
 
@@ -552,13 +652,14 @@ class SubscribeTvEpisodeEntity:
 
     id: int
     subscribe_id: str
-    episodes: str
+    episodes: list[int]
 
     @classmethod
     def from_orm(cls, orm_model) -> Optional["SubscribeTvEpisodeEntity"]:
         if orm_model is None:
             return None
-        return cls(id=orm_model.ID, subscribe_id=orm_model.RSSID or "", episodes=orm_model.EPISODES or "")
+        # 集号明细已拆到 SUBSCRIBE_TV_EPISODE_ITEMS，父实体不再携带 CSV
+        return cls(id=orm_model.ID, subscribe_id=orm_model.RSSID or "", episodes=[])
 
     # 从 ORM 列名到 dataclass 字段名的映射
     _ORM_FIELD_MAP = {

@@ -1,12 +1,11 @@
 """SubscribeMatcher 单元测试."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.media.identity.matcher import TargetMatcher
-from app.media.identity.models import Work
 from app.services.subscribe.matcher import SubscribeMatcher
 
 
@@ -16,6 +15,14 @@ def _make_media_info(mtype, title, year, tmdb_id=None):
     media_info.title = title
     media_info.year = year
     media_info.tmdb_id = tmdb_id
+    media_info.metadata_ref = None
+    media_info.identity_id = None
+    media_info.anchor_provider = None
+    media_info.anchor_external_id = None
+    media_info.cn_name = None
+    media_info.en_name = None
+    media_info.original_title = None
+    media_info.aliases = []
     media_info.rev_string = title
     media_info.org_string = f"{title} {year}"
     media_info.get_name.return_value = title
@@ -35,7 +42,7 @@ def matcher():
 class TestSubscribeMatcher:
     def test_movie_torrent_does_not_match_tv_subscription(self, matcher):
         """电影种子不应匹配电视剧订阅."""
-        media_info = _make_media_info(MediaType.MOVIE, "攻壳机动队", "1995")
+        media_info = _make_media_info(ProviderMediaType.MOVIE, "攻壳机动队", "1995")
         rss_tvs = {
             1: {
                 "name": "攻壳机动队",
@@ -62,7 +69,7 @@ class TestSubscribeMatcher:
 
     def test_tv_torrent_matches_tv_subscription(self, matcher):
         """电视剧种子应匹配同名同年份电视剧订阅."""
-        media_info = _make_media_info(MediaType.TV, "攻壳机动队", "2026")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "攻壳机动队", "2026")
         rss_tvs = {
             1: {
                 "name": "攻壳机动队",
@@ -90,7 +97,7 @@ class TestSubscribeMatcher:
 
     def test_anime_torrent_matches_tv_subscription(self, matcher):
         """动漫种子应匹配电视剧订阅."""
-        media_info = _make_media_info(MediaType.ANIME, "攻壳机动队", "2026")
+        media_info = _make_media_info(ProviderMediaType.ANIME, "攻壳机动队", "2026")
         rss_tvs = {
             1: {
                 "name": "攻壳机动队",
@@ -118,7 +125,7 @@ class TestSubscribeMatcher:
 
     def test_movie_torrent_matches_movie_subscription(self, matcher):
         """电影种子应匹配电影订阅."""
-        media_info = _make_media_info(MediaType.MOVIE, "攻壳机动队", "1995")
+        media_info = _make_media_info(ProviderMediaType.MOVIE, "攻壳机动队", "1995")
         rss_movies = {
             1: {
                 "name": "攻壳机动队",
@@ -145,7 +152,7 @@ class TestSubscribeMatcher:
 
     def test_tv_torrent_does_not_match_movie_subscription(self, matcher):
         """电视剧种子不应匹配电影订阅."""
-        media_info = _make_media_info(MediaType.TV, "攻壳机动队", "2026")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "攻壳机动队", "2026")
         rss_movies = {
             1: {
                 "name": "攻壳机动队",
@@ -170,13 +177,13 @@ class TestSubscribeMatcher:
         assert match_flag is False
 
     def test_year_mismatch_blocks_fuzzy_match(self, matcher):
-        media_info = _make_media_info(MediaType.MOVIE, "Ghost in the Shell", "1995")
+        media_info = _make_media_info(ProviderMediaType.MOVIE, "Ghost in the Shell", "1995")
         rss_movies = {1: {"name": "Ghost in the Shell", "year": "2026", "tmdbid": "255358", "fuzzy_match": True}}
         match_flag, _, _ = matcher.match(media_info, rss_movies, {}, "test_site", None, "", False, "", {}, False)
         assert match_flag is False
 
     def test_torrent_metadata_not_mutated_after_match(self, matcher):
-        media_info = _make_media_info(MediaType.TV, "Ghost In The Shell", "2026", tmdb_id=0)
+        media_info = _make_media_info(ProviderMediaType.SERIES, "Ghost In The Shell", "2026", tmdb_id=0)
         rss_tvs = {1: {"name": "攻壳机动队", "year": "2026", "season": "S01", "tmdbid": "255358", "fuzzy_match": False}}
         o_title, o_year, o_type, o_tmdb = media_info.title, media_info.year, media_info.type, media_info.tmdb_id
         matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
@@ -202,64 +209,26 @@ class TestUnifiedMatching:
 
     def test_same_tmdb_matches(self, matcher):
         """同一 tmdb_id → id_match 命中"""
-        media_info = _make_media_info(MediaType.TV, "Ghost In The Shell", "2026", tmdb_id=255358)
+        media_info = _make_media_info(ProviderMediaType.SERIES, "Ghost In The Shell", "2026", tmdb_id=255358)
         rss_tvs = {1: {"name": "攻壳机动队", "year": "2026", "season": "S01", "tmdbid": "255358", "fuzzy_match": False}}
-        with (
-            patch("app.services.subscribe.matcher.settings") as mock_settings,
-            patch(
-                "app.services.subscribe.matcher.get_target_matcher",
-                return_value=_unified_target_matcher(),
-            ),
-        ):
-            mock_settings.get.return_value = {"target_matcher": True}
-            match_flag, match_msg, match_info = matcher.match(
-                media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False
-            )
+        match_flag, match_msg, match_info = matcher.match(
+            media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False
+        )
         assert match_flag is True
         assert match_info["name"] == "攻壳机动队"
 
     def test_different_tmdb_rejected(self, matcher):
         """不同 tmdb_id 且无 franchise 关系 → 拒绝"""
-        media_info = _make_media_info(MediaType.TV, "Ghost In The Shell", "2026", tmdb_id=62070)
+        media_info = _make_media_info(ProviderMediaType.SERIES, "Ghost In The Shell", "2026", tmdb_id=62070)
         rss_tvs = {1: {"name": "攻壳机动队", "year": "2026", "season": "S01", "tmdbid": "255358", "fuzzy_match": False}}
-        with (
-            patch("app.services.subscribe.matcher.settings") as mock_settings,
-            patch(
-                "app.services.subscribe.matcher.get_target_matcher",
-                return_value=_unified_target_matcher(),
-            ),
-        ):
-            mock_settings.get.return_value = {"target_matcher": True}
-            match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
+        match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
         assert match_flag is False
 
     def test_same_franchise_different_edition_rejected(self, matcher):
         """同 franchise 不同 edition（SAC_2045 vs 2026 新剧）→ 可解释拒绝"""
-        works = {
-            62070: Work(
-                source="tmdb",
-                work_id=62070,
-                franchise="ghostintheshell",
-                official_titles=["Ghost in the Shell SAC_2045"],
-            ),
-            255358: Work(
-                source="tmdb",
-                work_id=255358,
-                franchise="ghostintheshell",
-                official_titles=["Ghost in the Shell"],
-            ),
-        }
-        media_info = _make_media_info(MediaType.TV, "Ghost In The Shell SAC_2045", "2020", tmdb_id=62070)
+        media_info = _make_media_info(ProviderMediaType.SERIES, "Ghost In The Shell SAC_2045", "2020", tmdb_id=62070)
         rss_tvs = {1: {"name": "攻壳机动队", "year": "2026", "season": "S01", "tmdbid": "255358", "fuzzy_match": False}}
-        with (
-            patch("app.services.subscribe.matcher.settings") as mock_settings,
-            patch(
-                "app.services.subscribe.matcher.get_target_matcher",
-                return_value=_unified_target_matcher(works),
-            ),
-        ):
-            mock_settings.get.return_value = {"target_matcher": True}
-            match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
+        match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
         assert match_flag is False
 
 
@@ -268,7 +237,7 @@ class TestFuzzyNameMatch:
 
     def test_regex_metachar_treated_as_literal(self, matcher):
         """订阅名含正则元字符 → 按字面子串匹配，不当作正则"""
-        media_info = _make_media_info(MediaType.TV, "攻壳机动队", "2026")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "攻壳机动队", "2026")
         rss_tvs = {
             1: {"name": "攻壳机动队(2026)", "year": "2026", "season": "S01", "tmdbid": None, "fuzzy_match": True}
         }
@@ -277,7 +246,7 @@ class TestFuzzyNameMatch:
 
     def test_punct_differs_still_matches(self, matcher):
         """标点/大小写差异经归一化后仍匹配"""
-        media_info = _make_media_info(MediaType.TV, "Ghost.In.The.Shell", "2026")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "Ghost.In.The.Shell", "2026")
         rss_tvs = {
             1: {"name": "ghost in the shell", "year": "2026", "season": "S01", "tmdbid": None, "fuzzy_match": True}
         }
@@ -286,7 +255,7 @@ class TestFuzzyNameMatch:
 
     def test_name_not_in_title_rejected(self, matcher):
         """名称与种子标题无包含关系 → 拒绝"""
-        media_info = _make_media_info(MediaType.TV, "Star Wars", "1977")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "Star Wars", "1977")
         rss_tvs = {1: {"name": "攻壳机动队", "year": "2026", "season": "S01", "tmdbid": None, "fuzzy_match": True}}
         match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
         assert match_flag is False
@@ -315,7 +284,7 @@ class TestMultiUserFanout:
 
     def test_sibling_subscription_attached(self, matcher):
         """同媒体多用户订阅：主匹配携带兄弟订阅 id"""
-        media_info = _make_media_info(MediaType.TV, "进击的巨人", "2013")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "进击的巨人", "2013")
         rss_tvs = {1: self._tv_sub(1, 1), 2: self._tv_sub(2, 2)}
         match_flag, _, match_info = self._match(matcher, media_info, rss_tvs)
         assert match_flag is True
@@ -323,7 +292,7 @@ class TestMultiUserFanout:
 
     def test_sibling_with_different_quality_not_fanned_out(self, matcher):
         """过滤要求不同的兄弟订阅不联动（避免高要求用户被低清共享副本满足）"""
-        media_info = _make_media_info(MediaType.TV, "进击的巨人", "2013")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "进击的巨人", "2013")
         rss_tvs = {1: self._tv_sub(1, 1), 2: self._tv_sub(2, 2, filter_pix="4k")}
         match_flag, _, match_info = self._match(matcher, media_info, rss_tvs)
         assert match_flag is True
@@ -331,21 +300,21 @@ class TestMultiUserFanout:
 
     def test_sibling_with_over_edition_not_fanned_out(self, matcher):
         """开洗版的兄弟订阅不联动（洗版需要后续升级下载）"""
-        media_info = _make_media_info(MediaType.TV, "进击的巨人", "2013")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "进击的巨人", "2013")
         rss_tvs = {1: self._tv_sub(1, 1), 2: self._tv_sub(2, 2, over_edition=1)}
         match_flag, _, match_info = self._match(matcher, media_info, rss_tvs)
         assert match_flag is True
         assert match_info.get("sibling_rssids") is None
 
     def test_single_subscription_no_siblings(self, matcher):
-        media_info = _make_media_info(MediaType.TV, "进击的巨人", "2013")
+        media_info = _make_media_info(ProviderMediaType.SERIES, "进击的巨人", "2013")
         rss_tvs = {1: self._tv_sub(1, 1)}
         match_flag, _, match_info = self._match(matcher, media_info, rss_tvs)
         assert match_flag is True
         assert match_info.get("sibling_rssids") is None
 
 
-class TestSubscribeMediaTypePropagation:
+class TestSubscribeProviderMediaTypePropagation:
     """订阅类型需在匹配阶段透传：动漫订阅→anime，且识别的动漫不被 tv 订阅降级."""
 
     def _match(self, matcher, media_type, rss_info):
@@ -367,7 +336,7 @@ class TestSubscribeMediaTypePropagation:
     def test_anime_subscription_sets_anime(self, matcher):
         flag, media_info = self._match(
             matcher,
-            MediaType.TV,
+            ProviderMediaType.SERIES,
             {
                 "name": "克雷瓦提斯",
                 "year": "2025",
@@ -378,22 +347,88 @@ class TestSubscribeMediaTypePropagation:
             },
         )
         assert flag is True
-        assert media_info.type == MediaType.ANIME
+        assert media_info.type == ProviderMediaType.ANIME
 
     def test_identified_anime_not_downgraded_by_tv_subscription(self, matcher):
         flag, media_info = self._match(
             matcher,
-            MediaType.ANIME,
+            ProviderMediaType.ANIME,
             {"name": "克雷瓦提斯", "year": "2025", "season": "S01", "tmdbid": None, "fuzzy_match": False, "type": "tv"},
         )
         assert flag is True
-        assert media_info.type == MediaType.ANIME
+        assert media_info.type == ProviderMediaType.ANIME
 
     def test_tv_subscription_keeps_tv(self, matcher):
         flag, media_info = self._match(
             matcher,
-            MediaType.TV,
+            ProviderMediaType.SERIES,
             {"name": "克雷瓦提斯", "year": "2025", "season": "S01", "tmdbid": None, "fuzzy_match": False, "type": "tv"},
         )
         assert flag is True
-        assert media_info.type == MediaType.TV
+        assert media_info.type == ProviderMediaType.SERIES
+
+
+def test_tmdb_lookup_failure_falls_back_to_title(matcher):
+    """TMDB 未匹配到 id 时，标题/年份一致仍应命中订阅。"""
+    media_info = _make_media_info(ProviderMediaType.ANIME, "学生会也有洞！", "2026", tmdb_id=0)
+    rss_tvs = {
+        1: {
+            "name": "学生会也有洞！",
+            "year": "2026",
+            "season": "S01",
+            "tmdbid": "283938",
+            "fuzzy_match": False,
+        }
+    }
+    match_flag, _, match_info = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
+    assert match_flag is True
+    assert match_info["tmdbid"] == "283938"
+
+
+def test_tmdb_lookup_failure_does_not_match_other_title(matcher):
+    media_info = _make_media_info(ProviderMediaType.ANIME, "别的动画", "2026", tmdb_id=0)
+    rss_tvs = {
+        1: {
+            "name": "学生会也有洞！",
+            "year": "2026",
+            "season": "S01",
+            "tmdbid": "283938",
+            "fuzzy_match": False,
+        }
+    }
+    match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
+    assert match_flag is False
+
+
+def test_unified_metadata_ref_matches_without_tmdb(matcher):
+    media_info = _make_media_info(ProviderMediaType.ANIME, "学生会也有洞！", "2026", tmdb_id=0)
+    media_info.metadata_ref = "id:01M69GB47DAN6XX463AZ8XZXP6"
+    rss_tvs = {
+        1: {
+            "name": "学生会也有洞！",
+            "year": "2026",
+            "season": "S01",
+            "tmdbid": "283938",
+            "metadata_ref": "id:01M69GB47DAN6XX463AZ8XZXP6",
+            "fuzzy_match": False,
+        }
+    }
+    match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
+    assert match_flag is True
+
+
+def test_unified_metadata_ref_conflict_is_rejected(matcher):
+    media_info = _make_media_info(ProviderMediaType.ANIME, "学生会也有洞！", "2026", tmdb_id=0)
+    media_info.metadata_ref = "id:OTHER"
+    rss_tvs = {
+        1: {
+            "name": "学生会也有洞！",
+            "year": "2026",
+            "season": "S01",
+            "tmdbid": "283938",
+            "metadata_ref": "id:01M69GB47DAN6XX463AZ8XZXP6",
+            "fuzzy_match": False,
+        }
+    }
+    match_flag, _, _ = matcher.match(media_info, {}, rss_tvs, "test_site", None, "", False, "", {}, False)
+    assert match_flag is False

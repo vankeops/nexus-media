@@ -5,13 +5,16 @@ import re
 import time
 from typing import Any, cast
 
+# Python 3.15+ 延迟加载下载器 SDK；旧版本忽略。
+__lazy_modules__ = {"qbittorrentapi", "bencode"}
+
 import qbittorrentapi
 from bencode import bdecode, bencode
 
 import log
 from app.core.exceptions import InfrastructureError, NetworkError
 from app.downloader.client._base import _IDownloadClient
-from app.downloader.schema import ConfigField, DownloaderConfigSchema
+from app.downloader.schema import ConfigField, DownloaderConfigSchema, queue_config_fields
 from app.downloader.strategy import RemoveStrategy
 from app.infrastructure.cache_system.decorators import cached
 from app.schemas.download import Torrent, TorrentStatus
@@ -22,6 +25,7 @@ class Qbittorrent(_IDownloadClient):
     client_id = "qbittorrent"
     client_type = "qbittorrent"
     client_name = "Qbittorrent"
+    color = "#3B82F6"
 
     config_schema = DownloaderConfigSchema(
         name="Qbittorrent",
@@ -30,8 +34,23 @@ class Qbittorrent(_IDownloadClient):
         fields=[
             ConfigField(id="host", required=True, title="地址", type="text", placeholder="127.0.0.1"),
             ConfigField(id="port", required=True, title="端口", type="text", placeholder="8080"),
-            ConfigField(id="username", required=True, title="用户名", type="text", placeholder="admin"),
+            ConfigField(
+                id="username",
+                required=False,
+                title="用户名",
+                type="text",
+                placeholder="admin",
+                tooltip="API Key 模式下可留空",
+            ),
             ConfigField(id="password", required=False, title="密码", type="password", placeholder="password"),
+            ConfigField(
+                id="api_key",
+                required=False,
+                title="API Key",
+                type="password",
+                placeholder="qBittorrent 5.2+ 可选",
+                tooltip="使用 qBittorrent 5.2+ 生成的 API Key；填写后优先于用户名密码认证",
+            ),
             ConfigField(
                 id="torrent_management",
                 required=False,
@@ -40,6 +59,7 @@ class Qbittorrent(_IDownloadClient):
                 options={"default": "默认", "manual": "手动", "auto": "自动"},
                 default="default",
             ),
+            *queue_config_fields("native", 5),
         ],
     )
 
@@ -52,6 +72,7 @@ class Qbittorrent(_IDownloadClient):
     port = None
     username = None
     password = None
+    api_key = None
     download_dir = []
     name = "测试"
     _sync_rid: int = 0
@@ -84,6 +105,7 @@ class Qbittorrent(_IDownloadClient):
             )
             self.username = self._client_config.get("username")
             self.password = self._client_config.get("password")
+            self.api_key = str(self._client_config.get("api_key") or "").strip() or None
             self.download_dir = self._client_config.get("download_dir") or []
             self.name = self._client_config.get("name") or ""
             self._torrent_management = self._client_config.get("torrent_management")
@@ -120,6 +142,7 @@ class Qbittorrent(_IDownloadClient):
                 port=self.port,
                 username=self.username,
                 password=self.password,
+                api_key=self.api_key,
                 VERIFY_WEBUI_CERTIFICATE=False,
                 REQUESTS_ARGS={"timeout": (15, 60)},
             )
@@ -129,7 +152,7 @@ class Qbittorrent(_IDownloadClient):
             except qbittorrentapi.LoginFailed as e:
                 log.error(f"[{self.client_name}]{self.name} 登录失败：{e}")
             return qbt
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -141,7 +164,7 @@ class Qbittorrent(_IDownloadClient):
             return False
         try:
             return bool(self.qbc.transfer_info())
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -186,7 +209,7 @@ class Qbittorrent(_IDownloadClient):
             else:
                 self.qbc.torrent_categories.create_category(name=name, save_path=save_path)
                 log.info(f"[{self.client_name}]{self.name} 创建分类：{name}，路径：{save_path}")
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -225,7 +248,7 @@ class Qbittorrent(_IDownloadClient):
             for torrent in torrents:
                 try:
                     torrent_list.append(self.torrent_properties(torrent=torrent))
-                except (InfrastructureError, NetworkError):
+                except InfrastructureError, NetworkError:
                     raise
                 except Exception:
                     log.warn(f"[Qbittorrent]获取种子 {torrent.get('hash', '')} 属性失败，跳过")
@@ -249,7 +272,7 @@ class Qbittorrent(_IDownloadClient):
                         results.append(torrent)
                 return results or [], False
             return torrent_list or [], False
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             self._log_conn_error(f"[{self.client_name}]{self.name} 获取种子失败：{err!s}")
@@ -291,7 +314,7 @@ class Qbittorrent(_IDownloadClient):
             for torrent in torrent_list:
                 torrent.avg_upload_speed = self._get_torrent_avg_upload_speed(torrent.id)
             return torrent_list or [], False
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             self._log_conn_error(f"[{self.client_name}]{self.name} sync 失败，回退全量接口：{err!s}")
@@ -320,7 +343,7 @@ class Qbittorrent(_IDownloadClient):
             try:
                 torrents = self.qbc.torrents_info(status_filter=status_filter)
                 break
-            except (InfrastructureError, NetworkError):
+            except InfrastructureError, NetworkError:
                 raise
             except Exception as err:
                 # 403 会话失效：重登一次后重试；仍失败或连接类错误则优雅降级
@@ -406,7 +429,7 @@ class Qbittorrent(_IDownloadClient):
         try:
             self.qbc.torrents_delete_tags(torrent_hashes=ids, tags=tag)
             return True
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -418,7 +441,7 @@ class Qbittorrent(_IDownloadClient):
         try:
             self.qbc.torrents_add_tags(tags="已整理", torrent_hashes=ids)
             return True
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -436,7 +459,7 @@ class Qbittorrent(_IDownloadClient):
                 self.qbc.torrents_remove_tags(old_tags, torrent_hashes=ids)
                 self.qbc.torrents_add_tags(tags, torrent_hashes=ids)
             return True
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -447,7 +470,7 @@ class Qbittorrent(_IDownloadClient):
             return
         try:
             self.qbc.torrents_set_force_start(enable=True, torrent_hashes=ids)
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -469,7 +492,7 @@ class Qbittorrent(_IDownloadClient):
     def __get_last_add_torrentid_by_tag(self, tag, status=None):
         try:
             torrents, _ = self.get_torrents(status=status, tag=tag)
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -503,7 +526,7 @@ class Qbittorrent(_IDownloadClient):
                     info = torrent.get("info")
                     info_encoded = bencode(info)
                     return hashlib.sha1(info_encoded, usedforsecurity=False).hexdigest().lower()
-            except (InfrastructureError, NetworkError):
+            except InfrastructureError, NetworkError:
                 raise
             except Exception as err:
                 log.debug(f"[{Qbittorrent.client_name}]计算种子hash失败: {err!s}")
@@ -520,7 +543,7 @@ class Qbittorrent(_IDownloadClient):
             torrents, error = self.get_torrents(ids=[torrent_hash])
             if not error and torrents:
                 return True, torrent_hash
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             log.debug(f"[{self.client_name}]{self.name} 检查种子存在性失败: {err!s}")
@@ -665,7 +688,7 @@ class Qbittorrent(_IDownloadClient):
                 if success_count is not None:
                     try:
                         ret_ok = int(success_count or 0) > 0
-                    except (TypeError, ValueError):
+                    except TypeError, ValueError:
                         ret_ok = False
                     if not ret_ok:
                         detail = f"qBittorrent 5.2+ 返回 success_count={success_count}（重复种子/路径非法/已被拒绝）"
@@ -685,7 +708,7 @@ class Qbittorrent(_IDownloadClient):
                     f"qBittorrent 返回: {qbc_ret!r}（重复种子会返回 Fails.，需确认是否已在下载器中）"
                 )
             return ret_ok
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -734,7 +757,7 @@ class Qbittorrent(_IDownloadClient):
             return False
         try:
             return self.qbc.torrents_resume(torrent_hashes=ids)
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -745,7 +768,7 @@ class Qbittorrent(_IDownloadClient):
             return False
         try:
             return self.qbc.torrents_pause(torrent_hashes=ids)
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -759,7 +782,7 @@ class Qbittorrent(_IDownloadClient):
         try:
             self.qbc.torrents_delete(delete_files=delete_file, torrent_hashes=ids)
             return True
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -786,7 +809,7 @@ class Qbittorrent(_IDownloadClient):
                 priority=0,
             )
             return True
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -797,7 +820,7 @@ class Qbittorrent(_IDownloadClient):
             return None
         try:
             return self.qbc.torrents_files(torrent_hash=tid)
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -815,7 +838,7 @@ class Qbittorrent(_IDownloadClient):
                 priority=kwargs.get("priority"),
             )
             return True
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -830,7 +853,7 @@ class Qbittorrent(_IDownloadClient):
         ret_dirs = []
         try:
             categories = self.qbc.torrents_categories(requests_args={"timeout": (10, 30)}) or {}
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -849,7 +872,7 @@ class Qbittorrent(_IDownloadClient):
                 default_path = self.qbc.app_default_save_path()
                 if default_path:
                     dirs.append(str(default_path))
-            except (InfrastructureError, NetworkError):
+            except InfrastructureError, NetworkError:
                 raise
             except Exception as err:
                 ExceptionUtils.exception_traceback(err)
@@ -884,7 +907,7 @@ class Qbittorrent(_IDownloadClient):
                 upload_limit = upload_limit * 1024
                 if self.qbc.transfer.upload_limit != upload_limit:
                     self.qbc.transfer.upload_limit = upload_limit
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -895,7 +918,7 @@ class Qbittorrent(_IDownloadClient):
             return None
         try:
             info = self.qbc.transfer_info()
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -921,7 +944,7 @@ class Qbittorrent(_IDownloadClient):
             return False
         try:
             return self.qbc.torrents_recheck(torrent_hashes=ids)
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -935,7 +958,7 @@ class Qbittorrent(_IDownloadClient):
             if not status:
                 return
             return status.get("free_space_on_disk")
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -950,7 +973,7 @@ class Qbittorrent(_IDownloadClient):
         except qbittorrentapi.NotFound404Error:
             # 种子已被删除/清理（删种或整理竞态）：属正常，静默忽略
             return None
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -975,7 +998,7 @@ class Qbittorrent(_IDownloadClient):
             self.qbc.torrents_add_trackers(torrent_hashes=torrent_hash, urls=urls)
         except qbittorrentapi.NotFound404Error:
             return
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -987,7 +1010,7 @@ class Qbittorrent(_IDownloadClient):
             self.qbc.torrents_remove_trackers(torrent_hashes=torrent_hash, urls=urls)
         except qbittorrentapi.NotFound404Error:
             return
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -999,7 +1022,7 @@ class Qbittorrent(_IDownloadClient):
             self.qbc.torrents_edit_tracker(torrent_hash=torrent_hash, original_url=old_url, new_url=new_url)
         except qbittorrentapi.NotFound404Error:
             return
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
@@ -1021,16 +1044,24 @@ class Qbittorrent(_IDownloadClient):
             return ""
         return "|".join(errors)
 
+    # 403 重登冷却（秒）：避免并发/连续 403 触发重登风暴（qB 会对频繁登录封 IP）
+    _REAUTH_COOLDOWN = 10.0
+
     def _reauth_if_forbidden(self, err: Exception) -> bool:
         """qB 返回 403 多为会话失效（或登录失败被临时封禁）：尝试重新登录一次。
 
         返回 True 表示已重新登录成功，调用方可重试原请求。
+        调用方（公开方法）已持有每实例锁，故此处天然串行；再加冷却，避免 403 刷屏时反复重登。
         """
         if not isinstance(err, qbittorrentapi.Forbidden403Error) or not self.qbc:
             return False
+        now = time.monotonic()
+        if now - getattr(self, "_last_reauth_at", 0.0) < self._REAUTH_COOLDOWN:
+            return False
+        self._last_reauth_at = now
         try:
             self.qbc.auth_log_in()
-            log.warn(f"[{self.client_name}]{self.name} 会话失效，已重新登录 qBittorrent")
+            self._log_conn_error(f"[{self.client_name}]{self.name} 会话失效，已重新登录 qBittorrent")
             return True
         except Exception as relogin_err:  # noqa: BLE001
             self._log_conn_error(
@@ -1044,7 +1075,7 @@ class Qbittorrent(_IDownloadClient):
         try:
             properties = self.qbc.torrents_properties(torrent_hash=torrent_hash)
             return properties
-        except (InfrastructureError, NetworkError):
+        except InfrastructureError, NetworkError:
             raise
         except Exception as err:
             if self._reauth_if_forbidden(err):

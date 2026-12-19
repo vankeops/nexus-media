@@ -9,21 +9,27 @@ from typing import Any
 import log
 from app.core.exceptions import DomainError, ServiceError
 from app.db.repositories.download_repo_adapter import DownloadHistoryRepositoryAdapter
+from app.db.repositories.subscribe_repository import SubscribeRepository
 from app.domain.enums import SearchType
+from app.domain.lifecycle import LifecycleStage, LifecycleStatus
+from app.domain.media_types import MediaKind, ProviderMediaType, media_type_registry
 from app.infrastructure.temp import temp_manager
-from app.media import MediaService
+from app.media.display_image_policy import transform_display_image, unwrap_display_image_url
+from app.media.metadata.gateway import MetadataGateway
 from app.media.models import MediaInfo
+from app.media.poster_resolver import preferred_profile_poster
 from app.schemas.download import (
     DownloadResultDTO,
     IndexerStatisticsDTO,
 )
 from app.services.downloader_core import DownloaderCore as Downloader
 from app.services.indexer_service import IndexerService
+from app.services.lifecycle_service import LifecycleProjector
 from app.services.search_service import Searcher
 from app.services.torrentremover_core import TorrentRemoverService as TorrentRemover
+from app.sites.download.torrent import Torrent
 from app.sites.engine import SiteEngine
 from app.sites.site_cache import SiteCache
-from app.sites.torrent import Torrent
 
 
 class DownloadService:
@@ -36,25 +42,37 @@ class DownloadService:
     - 索引器统计数据格式化
     """
 
+    _metadata_gateway: MetadataGateway | None = None
+
     def __init__(
         self,
         downloader: Downloader,
         searcher: Searcher,
-        media_service: MediaService,
         sites: SiteCache,
         site_engine: SiteEngine,
         indexer_service: IndexerService,
         torrent_remover: TorrentRemover,
         download_history_repo: DownloadHistoryRepositoryAdapter,
+        subscribe_repo: SubscribeRepository | None = None,
+        lifecycle: LifecycleProjector | None = None,
+        metadata_gateway: MetadataGateway | None = None,
     ):
         self._downloader = downloader
         self._searcher = searcher
-        self._media = media_service
         self._sites = sites
         self._site_engine = site_engine
         self._indexer_service = indexer_service
         self._torrent_remover = torrent_remover
         self._download_history_repo = download_history_repo
+        self._subscribe_repo = subscribe_repo or SubscribeRepository()
+        self._lifecycle = lifecycle
+        self._metadata_gateway = metadata_gateway
+        self._progress_reported: dict[str, int] = {}
+
+    def _gw(self) -> MetadataGateway:
+        if self._metadata_gateway is None:
+            raise ServiceError("元数据网关不可用")
+        return self._metadata_gateway
 
     # ---------- 下载编排 ----------
 
@@ -80,23 +98,42 @@ class DownloadService:
         fail_messages = []
         for res in results:
             enclosure = self._resolve_download_url(res.PAGEURL, res.ENCLOSURE)
-            media = self._media.get_media_info(
-                title=res.TITLE or res.TORRENT_NAME,
+            media = self._gw().resolve_by_title(
+                res.TITLE or res.TORRENT_NAME,
                 subtitle=res.DESCRIPTION,
             )
             if not media:
                 # 识别失败时，用搜索记录已有的数据创建最小 MediaInfo
                 media = MediaInfo()
                 media.title = res.TITLE or res.TORRENT_NAME
-                if res.TMDBID:
+                if getattr(res, "ANCHOR_PROVIDER", None) and getattr(res, "ANCHOR_EXTERNAL_ID", None):
+                    media.anchor_provider = res.ANCHOR_PROVIDER
+                    media.anchor_external_id = res.ANCHOR_EXTERNAL_ID
+                    media.identity_id = getattr(res, "IDENTITY_ID", None)
+                    media.content_profile = getattr(res, "CONTENT_PROFILE", None) or "default"
+                elif str(res.TMDBID or "").isdigit():
                     media.tmdb_id = res.TMDBID
                 if res.POSTER:
                     media.poster_path = res.POSTER
             else:
-                if res.TMDBID and not media.tmdb_id:
+                if getattr(res, "ANCHOR_PROVIDER", None) and getattr(res, "ANCHOR_EXTERNAL_ID", None):
+                    media.anchor_provider = res.ANCHOR_PROVIDER
+                    media.anchor_external_id = res.ANCHOR_EXTERNAL_ID
+                    media.identity_id = getattr(res, "IDENTITY_ID", None)
+                    media.content_profile = getattr(res, "CONTENT_PROFILE", None) or "default"
+                elif str(res.TMDBID or "").isdigit() and not media.tmdb_id:
                     media.tmdb_id = res.TMDBID
                 if res.POSTER and not media.poster_path:
                     media.poster_path = res.POSTER
+            poster = unwrap_display_image_url(media.poster_path or "")
+            media.poster_path = preferred_profile_poster(
+                poster,
+                media.content_profile,
+                media.anchor_provider,
+                media.anchor_external_id,
+                media.type,
+                self._metadata_gateway,
+            )
             # 保存站点原始种子名，用于下载历史记录和后续识别
             media.org_string = res.TORRENT_NAME
             media.set_torrent_info(
@@ -104,6 +141,8 @@ class DownloadService:
                 size=res.SIZE,
                 site=res.SITE,
                 page_url=res.PAGEURL,
+                seeders=int(res.SEEDERS or 0),
+                peers=int(getattr(res, "PEERS", 0) or 0),
                 upload_volume_factor=float(res.UPLOAD_VOLUME_FACTOR if res.UPLOAD_VOLUME_FACTOR is not None else 1.0),
                 download_volume_factor=float(
                     res.DOWNLOAD_VOLUME_FACTOR if res.DOWNLOAD_VOLUME_FACTOR is not None else 1.0
@@ -138,6 +177,7 @@ class DownloadService:
         page_url: str,
         size: str,
         seeders: str,
+        peers: str,
         uploadvolumefactor: str,
         downloadvolumefactor: str,
         dl_dir: str,
@@ -150,7 +190,7 @@ class DownloadService:
         if not title or not enclosure:
             return DownloadResultDTO(success=False, message="种子信息有误")
 
-        media = self._media.get_media_info(title=title, subtitle=description)
+        media = self._gw().resolve_by_title(title, subtitle=description)
         if not media:
             # 识别完全失败时，用原始资源名创建最小 MediaInfo
             media = MediaInfo()
@@ -167,6 +207,7 @@ class DownloadService:
         media.upload_volume_factor = float(uploadvolumefactor if uploadvolumefactor is not None else 1.0)
         media.download_volume_factor = float(downloadvolumefactor if downloadvolumefactor is not None else 1.0)
         media.seeders = int(seeders or 0)
+        media.peers = int(peers or 0)
 
         _, ret, ret_msg = self._downloader.download(
             media_info=media,
@@ -201,6 +242,8 @@ class DownloadService:
             return DownloadResultDTO(success=False, message="没有种子文件或者种子链接")
 
         uploaded_files = []
+        success_count = 0
+        failures: list[str] = []
         try:
             # 处理上传的种子文件
             for file_item in files:
@@ -209,7 +252,7 @@ class DownloadService:
                 file_name = file_item.get("upload", {}).get("filename")
                 file_path = temp_manager.get_temp_path(file_name)
                 uploaded_files.append(file_path)
-                media_info = self._media.get_media_info(title=file_name)
+                media_info = self._gw().resolve_by_title(file_name)
                 if not media_info:
                     media_info = MediaInfo()
                     media_info.title = file_name
@@ -231,8 +274,10 @@ class DownloadService:
                     user_id=user_id,
                 )
                 if errmsg:
+                    failures.append(f"{file_name}: {errmsg}")
                     log.warn(f"[Download]推送下载器失败(文件): {errmsg}")
                 else:
+                    success_count += 1
                     log.info(f"[Download]已推送到下载器(文件): {file_name}")
 
             # 处理 URL 链接
@@ -257,7 +302,7 @@ class DownloadService:
                     if not file_path:
                         return DownloadResultDTO(success=False, message=f"下载种子文件失败： {retmsg}")
                     identify_title = title or os.path.basename(file_path)
-                    media_info = self._media.get_media_info(title=identify_title, subtitle=description)
+                    media_info = self._gw().resolve_by_title(identify_title, subtitle=description)
                     if not media_info:
                         media_info = MediaInfo()
                         media_info.title = identify_title
@@ -267,7 +312,7 @@ class DownloadService:
                 else:
                     # magnet 链接：用前端传入的 title/description 识别
                     identify_title = title or url
-                    media_info = self._media.get_media_info(title=identify_title, subtitle=description)
+                    media_info = self._gw().resolve_by_title(identify_title, subtitle=description)
                     if not media_info:
                         media_info = MediaInfo()
                         media_info.title = identify_title
@@ -295,8 +340,10 @@ class DownloadService:
                     user_id=user_id,
                 )
                 if errmsg:
+                    failures.append(f"{title or url}: {errmsg}")
                     log.warn(f"[Download]推送下载器失败: {errmsg}")
                 else:
+                    success_count += 1
                     log.info(f"[Download]已推送到下载器: {title or url}")
         finally:
             # 清理上传的临时文件
@@ -305,11 +352,15 @@ class DownloadService:
                     if os.path.exists(tmp_file):
                         os.remove(tmp_file)
                         log.debug(f"[Web]已删除上传的临时文件: {tmp_file}")
-                except (DomainError, ServiceError):
+                except DomainError, ServiceError:
                     raise
                 except Exception as e:
                     log.warn(f"[Web]删除上传的临时文件失败: {tmp_file}, {e!s}")
 
+        if failures and success_count == 0:
+            return DownloadResultDTO(success=False, message=f"添加下载失败：{failures[0]}")
+        if failures:
+            return DownloadResultDTO(success=True, message=f"部分添加成功，{len(failures)} 个失败：{failures[0]}")
         return DownloadResultDTO(success=True, message="添加下载完成！")
 
     # ---------- 正在下载任务（含媒体信息拼装） ----------
@@ -340,7 +391,7 @@ class DownloadService:
             downloader_conf = None
             try:
                 downloader_conf = self._downloader.get_downloader_conf(did)
-            except (DomainError, ServiceError):
+            except DomainError, ServiceError:
                 raise
             except Exception:
                 downloader_conf = None
@@ -360,11 +411,15 @@ class DownloadService:
             if not _client:
                 continue
             try:
-                progress_list = _client.get_downloading_progress(ids=ids) or []
-            except (DomainError, ServiceError):
+                progress_list = _client.get_downloading_progress(ids=ids)
+            except DomainError, ServiceError:
                 raise
             except Exception:
-                progress_list = []
+                progress_list = None
+            if progress_list is None:
+                # 查询失败：跳过本轮状态回写，绝不能在错误时把任务标记为完成
+                log.warn(f"[DownloadService]下载器 {did} 进度查询失败，跳过本轮状态更新")
+                continue
             progress_map = {p.get("id"): p for p in progress_list if p.get("id")}
 
             for task in tasks:
@@ -383,6 +438,8 @@ class DownloadService:
                         completed_ids.append((did, tid))
                         continue
 
+                    self._project_download_progress(task, prog_val)
+
                     # 任务还在下载中，确保 state 为 downloading
                     if getattr(task, "state", None) != "downloading":
                         active_ids.append((did, tid))
@@ -400,13 +457,16 @@ class DownloadService:
                             "size": progress.get("size", ""),
                             "downloader_id": did,
                             "downloader_name": downloader_name,
+                            "downloader_color": getattr(type(_client), "color", "") or "",
                             "client_id": downloader_conf.get("type") if downloader_conf else "",
                             "save_path": task.save_path,
+                            "site": task.site or "",
                             "labels": progress.get("labels", []),
                             "category": progress.get("category", ""),
+                            "content_profile": getattr(task, "content_profile", "") or "",
                         }
                     )
-                except (DomainError, ServiceError):
+                except DomainError, ServiceError:
                     raise
                 except Exception as e:
                     log.error(f"[DownloadService]处理任务 {task.download_id} 失败：{e}")
@@ -415,7 +475,7 @@ class DownloadService:
         if active_ids:
             try:
                 self._download_history_repo.batch_update_state([(did, tid, "downloading") for did, tid in active_ids])
-            except (DomainError, ServiceError):
+            except DomainError, ServiceError:
                 raise
             except Exception as e:
                 log.debug(f"[DownloadService]批量更新任务状态失败：{e}")
@@ -424,7 +484,7 @@ class DownloadService:
         if completed_ids:
             try:
                 self._download_history_repo.batch_update_state([(did, tid, "completed") for did, tid in completed_ids])
-            except (DomainError, ServiceError):
+            except DomainError, ServiceError:
                 raise
             except Exception as e:
                 log.debug(f"[DownloadService]批量标记任务完成失败：{e}")
@@ -434,12 +494,85 @@ class DownloadService:
         end = start + page_size
         return {"items": result[start:end], "total": total}
 
+    def _project_download_progress(self, task, progress: Any) -> None:
+        """把下载器百分比投影到生命周期；按 10% 步进降频，避免刷事件."""
+        if self._lifecycle is None:
+            return
+        try:
+            value = max(0, min(100, int(float(progress))))
+        except TypeError, ValueError:
+            return
+        key = str(getattr(task, "download_id", "") or getattr(task, "id", "") or "")
+        last = self._progress_reported.get(key)
+        if last is not None and abs(value - last) < 10:
+            return
+        self._progress_reported[key] = value
+        media = MediaInfo()
+        media.title = str(getattr(task, "title", "") or getattr(task, "torrent", "") or "")
+        media.year = str(getattr(task, "year", "") or "")
+        media.tmdb_id = str(getattr(task, "tmdb_id", "") or "")
+        media_ref = self._task_media_ref(task)
+        media.media_type_key = media_ref.key
+        media.media_kind = media_ref.kind.value
+        media.type = self._task_media_type(task)
+        media.anchor_provider = getattr(task, "anchor_provider", None)
+        media.anchor_external_id = getattr(task, "anchor_external_id", None)
+        media.identity_id = getattr(task, "identity_id", None)
+        media.content_profile = getattr(task, "content_profile", None) or "default"
+        try:
+            self._lifecycle.record_media(
+                media,
+                stage=LifecycleStage.DOWNLOADING,
+                status=LifecycleStatus.RUNNING,
+                event_type="download.progress",
+                progress=value,
+                event_key=f"download:{key}",
+            )
+        except Exception as exc:  # noqa: BLE001 - 进度投影失败不影响下载状态
+            log.debug(f"[DownloadService]下载进度投影失败 {key}: {exc}")
+
+    @staticmethod
+    def _task_media_ref(task):
+        value = str(getattr(task, "media_type", "") or "").strip()
+        profile = str(getattr(task, "content_profile", "") or "").strip()
+        return media_type_registry.resolve_profile(profile) or media_type_registry.resolve(value, profile)
+
+    @classmethod
+    def _task_media_type(cls, task) -> ProviderMediaType:
+        resolved = cls._task_media_ref(task)
+        if resolved.key == ProviderMediaType.ANIME.value:
+            return ProviderMediaType.ANIME
+        if resolved.kind == MediaKind.MOVIE:
+            return ProviderMediaType.MOVIE
+        if resolved.kind == MediaKind.EPISODIC:
+            return ProviderMediaType.SERIES
+        return ProviderMediaType.UNKNOWN
+
     def _build_display_info(self, task) -> tuple[str, str]:
         """根据下载历史任务构建显示标题和海报"""
         year = task.year
         se = task.season_episode
         display_name = task.title
         poster = task.poster or ""
+        profile = str(getattr(task, "content_profile", "") or "")
+        task_type = str(getattr(task, "type", "") or "").lower()
+        if not poster or not profile:
+            if not task_type or task_type == "movie":
+                try:
+                    hint = self._subscribe_repo.get_movie_subscription_hint(
+                        getattr(task, "anchor_provider", None),
+                        getattr(task, "anchor_external_id", None),
+                        display_name,
+                        identity_id=getattr(task, "identity_id", None),
+                    )
+                    if not poster:
+                        poster = str(hint.get("image") or "")
+                    if not profile:
+                        profile = str(hint.get("content_profile") or "")
+                except Exception as e:  # noqa: BLE001
+                    log.debug(f"[DownloadService]下载任务海报回填失败: {e}")
+        task.content_profile = profile or getattr(task, "content_profile", "")
+        poster = transform_display_image(str(profile or task.content_profile or ""), poster)
         if year:
             title = f"{display_name} ({year}) {se}"
         else:
@@ -513,6 +646,10 @@ class DownloadService:
         name = media_info.title or media_info.get_name()
         se = media_info.get_season_episode_string()
         poster = media_info.get_poster_image()
+        poster = transform_display_image(
+            str(getattr(media_info, "content_profile", "") or ""),
+            poster,
+        )
         if year:
             title = f"{name} ({year}) {se}"
         else:

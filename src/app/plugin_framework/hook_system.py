@@ -3,8 +3,7 @@ Hook System - 全局事件钩子系统
 插件通过注册钩子来响应系统事件
 """
 
-from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import log
 from app.db.repositories.plugin_framework_repository import PluginFrameworkRepository
@@ -24,7 +23,7 @@ class HookSystem:
         self,
         plugin_sandbox: "PluginSandbox | None" = None,
         repo: PluginFrameworkRepository | None = None,
-        executor: ThreadPoolExecutor | None = None,
+        executor: Any = None,
     ):
 
         self._plugin_sandbox = plugin_sandbox
@@ -111,6 +110,11 @@ class HookSystem:
             self._plugin_sandbox.call_hook(str(plugin_id), event, data)
         except Exception as e:
             log.error(f"[HookSystem] 插件 {plugin_id} 处理事件 {event} 失败: {e}")
+
+    def close(self) -> None:
+        """停止插件钩子线程池."""
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
 
     @property
     def EVENTS(self) -> list[str]:

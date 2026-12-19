@@ -13,13 +13,23 @@
     executor.shutdown(wait=True, timeout=30)
 """
 
+import contextvars
 import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import log
+from app.db.engine import background_engine_context, get_session_factory_override
 from app.utils.exception_utils import ExceptionUtils
+
+
+def _run_in_background(func: Callable, *args, **kwargs):
+    """后台线程统一使用后台 DB 连接池，避免占用 API 主池。"""
+    if get_session_factory_override() is not None:
+        return func(*args, **kwargs)
+    with background_engine_context():
+        return func(*args, **kwargs)
 
 
 class ThreadExecutor:
@@ -86,7 +96,7 @@ class ThreadExecutor:
 
         def _wrapper(*w_args, **w_kwargs):
             try:
-                return func(*w_args, **w_kwargs)
+                return _run_in_background(func, *w_args, **w_kwargs)
             except Exception as e:
                 log.warn(f"[ThreadExecutor:{self._name}] 任务异常: {func.__name__}")
                 ExceptionUtils.exception_traceback(e)
@@ -96,7 +106,9 @@ class ThreadExecutor:
 
         with self._lock:
             self._submitted += 1
-        return self.pool.submit(_wrapper, *args, **kwargs)
+        # 复制当前 contextvars（如调度任务的 DB 连接池覆盖），确保子线程继承
+        ctx = contextvars.copy_context()
+        return self.pool.submit(ctx.run, _wrapper, *args, **kwargs)
 
     def map(self, func: Callable, iterable: Iterator, timeout: float | None = None) -> Iterator:
         """并行执行 func 对 iterable 中每个元素，返回结果迭代器.
@@ -112,7 +124,7 @@ class ThreadExecutor:
 
         def _wrapper(item):
             try:
-                return func(item)
+                return _run_in_background(func, item)
             except Exception as e:
                 log.warn(f"[ThreadExecutor:{self._name}] map 任务异常: {func.__name__}")
                 ExceptionUtils.exception_traceback(e)
@@ -123,7 +135,12 @@ class ThreadExecutor:
 
         return self.pool.map(_wrapper, iterable, timeout=timeout)
 
-    def shutdown(self, wait: bool = True, timeout: float | None = None):
+    def shutdown(
+        self,
+        wait: bool = True,
+        timeout: float | None = None,
+        cancel_futures: bool = False,
+    ):
         """关闭线程池.
 
         :param wait: 是否等待所有任务完成
@@ -140,11 +157,11 @@ class ThreadExecutor:
             remaining = self.active_count
             if remaining > 0:
                 log.info(f"[ThreadExecutor]线程池关闭超时: {self._name} (remaining={remaining})")
-                self._pool.shutdown(wait=False, cancel_futures=True)
+                self._pool.shutdown(wait=False, cancel_futures=cancel_futures or True)
             else:
                 self._pool.shutdown(wait=False)
         else:
-            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool.shutdown(wait=False, cancel_futures=cancel_futures or True)
         self._pool = None
 
     def __enter__(self):

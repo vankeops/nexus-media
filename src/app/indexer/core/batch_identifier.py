@@ -3,7 +3,7 @@ import re
 import log
 from app.core.settings import settings
 from app.domain.enums import IdentifyStatus, ProgressKey
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.domain.validators.media_title import is_valid_media_title
 from app.infrastructure.cache_system import get_cache_manager
 from app.infrastructure.progress import ProgressTracker
@@ -99,7 +99,7 @@ class BatchIdentifier:
 
     def identify(self, candidates, progress_key=ProgressKey.Search, match_media: MediaInfo | None = None):
         """
-        对 candidates 中 skip_tmdb=False 的条目分组识别。
+        对 candidates 中尚未锚定身份的条目分组识别。
 
         :param match_media: 搜索/订阅目标媒体，提供时启用先验直通
         """
@@ -109,7 +109,7 @@ class BatchIdentifier:
         groups: dict[str, dict] = {}
         order: list[str] = []
         for cand in candidates:
-            if cand.skip_tmdb:
+            if cand.identity_anchored:
                 continue
             cache_key = self.build_cache_key(cand.meta_info, cand.item.get("title"))
             if not cache_key:
@@ -133,6 +133,7 @@ class BatchIdentifier:
                     "enclosure": cand.item.get("enclosure"),
                     "size": cand.item.get("size"),
                     "seeders": cand.item.get("seeders"),
+                    "target_tmdb_id": str(getattr(match_media, "tmdb_id", "") or "") if match_media else "",
                 }
                 groups[cache_key] = g
                 order.append(cache_key)
@@ -184,7 +185,9 @@ class BatchIdentifier:
         # 别名扩充：一次 TMDB API，有缓存；失败不影响搜索可用性
         if match_media and target_names:
             try:
-                extra = self.media.get_all_names(match_media.tmdb_id, match_media.type or MediaType.TV) or []
+                extra = (
+                    self.media.get_all_names(match_media.tmdb_id, match_media.type or ProviderMediaType.SERIES) or []
+                )
             except Exception as e:
                 log.warn(f"[BatchIdentifier]获取目标别名失败，直通降级为保守模式: {e}")
                 extra = []
@@ -238,7 +241,7 @@ class BatchIdentifier:
         if not pending:
             return
 
-        log.info(f"[BatchIdentifier]{len(pending)} 组需查 TMDB")
+        log.info(f"[BatchIdentifier]{len(pending)} 组需身份识别")
         try:
             status_map = self.media.identify_groups(pending)
         except Exception as e:
@@ -287,7 +290,7 @@ class BatchIdentifier:
                 pending.append(g)
                 stats["external_pending"] += 1
                 continue
-            self._apply_result(key, result)
+            self._apply_result(key, result, g)
             if result.status == IdentifyStatus.HIT:
                 stats["local_hit"] += 1
             elif result.status == IdentifyStatus.NOT_FOUND:
@@ -306,7 +309,7 @@ class BatchIdentifier:
         for g in pending:
             result = ext_results.get(g["_cache_key"])
             if result:
-                self._apply_result(g["_cache_key"], result)
+                self._apply_result(g["_cache_key"], result, g)
                 if result.status == IdentifyStatus.HIT:
                     stats["external_hit"] += 1
                 else:
@@ -314,7 +317,9 @@ class BatchIdentifier:
                 log.info(f"[BatchIdentifier]{g['title'][:50]} [{result.reason}] confidence={result.confidence:.2f}")
         log.info(f"[BatchIdentifier]识别完成: {stats}")
 
-    def _apply_result(self, key: str, result) -> None:
+    def _apply_result(self, key: str, result, group: dict | None = None) -> None:
+        if result.status in (IdentifyStatus.HIT, IdentifyStatus.NOT_FOUND) and result.media_info:
+            pass
         if result.status == IdentifyStatus.HIT and result.media_info:
             # 置信度透传：ResolveResult.confidence → 缓存 MediaInfo
             result.media_info.confidence = result.confidence
@@ -334,7 +339,7 @@ class BatchIdentifier:
         m_type = getattr(match_media, "type", None)
         g_type = group.get("type")
         if g_type and m_type and g_type != m_type:
-            if not ({g_type, m_type} <= {MediaType.TV, MediaType.ANIME}):
+            if not ({g_type, m_type} <= {ProviderMediaType.SERIES, ProviderMediaType.ANIME}):
                 return False
         g_year = str(group.get("year") or "")
         m_year = str(getattr(match_media, "year", "") or "")
@@ -343,13 +348,16 @@ class BatchIdentifier:
         if g_year == m_year:
             return True
         # 剧集/动漫：年份不一致不作为硬冲突（多季/重制/发行年差异）
-        if m_type in (MediaType.TV, MediaType.ANIME) or g_type in (MediaType.TV, MediaType.ANIME):
+        if m_type in (ProviderMediaType.SERIES, ProviderMediaType.ANIME) or g_type in (
+            ProviderMediaType.SERIES,
+            ProviderMediaType.ANIME,
+        ):
             return True
         return False
 
     @staticmethod
     def _build_group_media_info(group: dict) -> MediaInfo:
-        """由组元信息构造无 TMDB 的 MediaInfo（本地排除/未命中用）"""
+        """由组元信息构造无外部元数据的 MediaInfo（本地排除/未命中用）"""
         seasons = group.get("seasons") or []
         episodes = group.get("episodes") or []
         info = MediaInfo(
@@ -378,7 +386,7 @@ class BatchIdentifier:
         info.type = info.type or getattr(match_media, "type", None)
         info.title = getattr(match_media, "title", None)
         info.original_title = getattr(match_media, "original_title", None)
-        info.tmdb_info = getattr(match_media, "tmdb_info", None) or {}
+        info.provider_data = getattr(match_media, "provider_data", None) or {}
         info.poster_path = getattr(match_media, "poster_path", None)
         info.backdrop_path = getattr(match_media, "backdrop_path", None)
         # 全名严格命中目标别名集 → 最高置信

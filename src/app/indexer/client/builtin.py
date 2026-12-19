@@ -10,17 +10,19 @@ import datetime
 from threading import Lock
 
 import log
-from app.core.system_config import SystemConfig
 from app.db.repositories.download_repository import DownloadRepository
 from app.db.repositories.indexer_config_repo_adapter import IndexerConfigRepositoryAdapter
 from app.db.repositories.indexer_site_config_repo_adapter import IndexerSiteConfigRepositoryAdapter
 from app.domain.enums import ProgressKey, SearchType, SystemConfigKey
-from app.indexer.client._base import _IIndexClient
+from app.indexer.client.base import IndexerClientBase
 from app.indexer.configuration import IndexerHelper
 from app.indexer.schema import IndexerConfigSchema
 from app.infrastructure.progress import ProgressTracker
+from app.infrastructure.system_config import SystemConfig
+from app.sites.config.runtime_config import SiteRuntimeConfig
 from app.sites.engine import SiteEngine
-from app.sites.searcher_factory import create_searcher
+from app.sites.search.search_gate import SiteSearchBusyError, get_site_search_gate
+from app.sites.search.searcher_factory import create_searcher
 from app.sites.site_cache import SiteCache
 from app.utils import StringUtils
 from app.utils.config_tools import get_ua
@@ -32,7 +34,7 @@ _STATS_LOCK = Lock()
 _MAX_SEARCH_PAGES = 5
 
 
-class BuiltinIndexer(_IIndexClient):
+class BuiltinIndexer(IndexerClientBase):
     """
     内置索引器
 
@@ -145,6 +147,10 @@ class BuiltinIndexer(_IIndexClient):
                 continue
 
             render = bool(site.get("chrome"))
+            site_def = self._site_engine.get_by_url(url) if url else None
+            runtime_config = {}
+            if site_def:
+                runtime_config = SiteRuntimeConfig.resolve(site_def, site, "search").as_search_config()["user_config"]
             indexer = self._indexer_helper.get_indexer(
                 url=url,
                 siteid=site.get("id"),
@@ -161,6 +167,11 @@ class BuiltinIndexer(_IIndexClient):
                 render=render,
                 chrome=site.get("chrome"),
                 browser_render=site.get("browser_render"),
+                browser_persistent=site.get("browser_persistent"),
+                note=site.get("note") or {},
+                api_profile=site.get("api_profile"),
+                api_credentials=site.get("api_credentials") or {},
+                runtime_config=runtime_config,
             )
             if indexer:
                 if indexer_id and (str(indexer.id) == str(indexer_id) or site.get("name") == indexer_id):
@@ -187,11 +198,6 @@ class BuiltinIndexer(_IIndexClient):
         if not indexer or not key_word:
             return []
 
-        # 站点流控
-        if self._site_cache.check_ratelimit(indexer.siteid):
-            self._progress.update(ptype=progress_key, text=f"{indexer.name} 触发站点流控，跳过 ...")
-            return []
-
         if filter_args is None:
             _filter_args = {}
         else:
@@ -214,11 +220,26 @@ class BuiltinIndexer(_IIndexClient):
         result_array = []
         error_flag = False
         last_error = ""
-        mtype = match_media.type if (match_media and match_media.tmdb_info) else None
+        mtype = match_media.type if (match_media and match_media.provider_data) else None
+        content_profile = (
+            str(getattr(match_media, "content_profile", "") or "")
+            if match_media
+            else str(_filter_args.get("content_profile") or "")
+        )
         try:
-            error_flag, result_array, last_error = self.__search_via_engine(
-                search_word=search_word, indexer=indexer, mtype=mtype, paginate=True
-            )
+            with get_site_search_gate().acquire(indexer.siteid):
+                error_flag, result_array, last_error = self.__search_via_engine(
+                    search_word=search_word,
+                    indexer=indexer,
+                    mtype=mtype,
+                    content_profile=content_profile,
+                    paginate=True,
+                    user_id=_filter_args.get("user_id"),
+                )
+        except SiteSearchBusyError:
+            log.warn(f"[{self.client_name}]{indexer.name} 搜索排队超时，本轮跳过")
+            self._progress.update(ptype=progress_key, text=f"{indexer.name} 搜索繁忙，本轮跳过")
+            return []
         except Exception as err:
             error_flag = True
             last_error = str(err)
@@ -226,6 +247,8 @@ class BuiltinIndexer(_IIndexClient):
         # 站点级失败（超时/HTTP 错误等被 searcher 吞掉、不抛异常）同样计为失败
         if not error_flag and last_error:
             error_flag = True
+            if any(token in last_error.lower() for token in ("429", "rate limit", "too many", "频繁")):
+                get_site_search_gate().mark_deferred(getattr(indexer, "siteid", None))
 
         seconds = round((datetime.datetime.now() - start_time).total_seconds(), 1)
 
@@ -285,6 +308,8 @@ class BuiltinIndexer(_IIndexClient):
         # 站点级失败（超时/HTTP 错误等被 searcher 吞掉、不抛异常）同样计为失败
         if not error_flag and last_error:
             error_flag = True
+            if any(token in last_error.lower() for token in ("429", "rate limit", "too many")):
+                get_site_search_gate().mark_deferred(getattr(indexer, "siteid", None))
 
         seconds = round((datetime.datetime.now() - start_time).total_seconds(), 1)
         with _STATS_LOCK:
@@ -296,13 +321,25 @@ class BuiltinIndexer(_IIndexClient):
             )
         return result_array
 
-    def __search_via_engine(self, search_word, indexer, mtype=None, page=0, paginate=False, page_size=100):
+    def __search_via_engine(
+        self,
+        search_word,
+        indexer,
+        mtype=None,
+        page=0,
+        paginate=False,
+        page_size=100,
+        content_profile=None,
+        user_id=None,
+    ):
         """执行站点搜索，返回 (error_flag, result_array, last_error) — last_error 为局部值，避免并发共享污染"""
         engine = self._site_engine
         site_def = engine.get_by_id(str(indexer.id)) or engine.get_by_url(indexer.domain or "")
         if not site_def or not (site_def.api or site_def.html):
             return True, [], ""
         user_config = self._build_user_config(indexer)
+        if user_id is not None:
+            user_config["user_id"] = user_id
         searcher = create_searcher(indexer.domain, site_engine=self._site_engine, user_config=user_config)
         if not searcher:
             return True, [], ""
@@ -311,13 +348,24 @@ class BuiltinIndexer(_IIndexClient):
         result_array = []
         try:
             if not paginate:
-                result_array = searcher.search(keyword=search_word, page=page, mtype=mtype, page_size=page_size)
+                result_array = searcher.search(
+                    keyword=search_word,
+                    page=page,
+                    mtype=mtype,
+                    page_size=page_size,
+                    content_profile=content_profile,
+                )
             else:
                 seen: set = set()
                 first_page_count = None
                 cur_page = page
                 while cur_page - page < _MAX_SEARCH_PAGES:
-                    batch = searcher.search(keyword=search_word, page=cur_page, mtype=mtype)
+                    batch = searcher.search(
+                        keyword=search_word,
+                        page=cur_page,
+                        mtype=mtype,
+                        content_profile=content_profile,
+                    )
                     if not batch:
                         break
                     new_count = 0
@@ -363,6 +411,22 @@ class BuiltinIndexer(_IIndexClient):
 
     @staticmethod
     def _build_user_config(indexer):
+        runtime_config = getattr(indexer, "runtime_config", {}) or {}
+        if runtime_config:
+            user_config = dict(runtime_config)
+            # runtime_config 可能已选中 SPA profile 并带 SPA token；顶层认证字段必须
+            # 回到站点基础配置，否则 official profile 会误用 SPA token，回退也仍 401。
+            for key in ("cookie", "api_key", "bearer_token", "headers", "api_profile", "api_credentials", "note"):
+                value = getattr(indexer, key, None)
+                if value not in (None, "", {}, []):
+                    user_config[key] = value
+            user_config.setdefault("ua", getattr(indexer, "ua", "") or get_ua())
+            user_config.setdefault("domain", getattr(indexer, "domain", "") or "")
+            user_config.setdefault("chrome", getattr(indexer, "chrome", False))
+            user_config.setdefault("browser_render", getattr(indexer, "browser_render", False))
+            user_config.setdefault("browser_persistent", getattr(indexer, "browser_persistent", False))
+            user_config.setdefault("proxy", getattr(indexer, "proxy", False))
+            return user_config
         user_config = {
             "cookie": getattr(indexer, "cookie", "") or "",
             "ua": getattr(indexer, "ua", "") or get_ua(),
@@ -374,6 +438,9 @@ class BuiltinIndexer(_IIndexClient):
             "chrome": getattr(indexer, "chrome", False),
             "browser_render": getattr(indexer, "browser_render", False),
             "browser_persistent": getattr(indexer, "browser_persistent", False),
+            "note": getattr(indexer, "note", {}) or {},
+            "api_profile": getattr(indexer, "api_profile", "") or "",
+            "api_credentials": getattr(indexer, "api_credentials", {}) or {},
         }
         if indexer.headers and not user_config.get("api_key") and not user_config.get("bearer_token"):
             try:

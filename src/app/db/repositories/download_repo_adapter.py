@@ -24,14 +24,55 @@ class DownloadHistoryRepositoryAdapter(IDownloadHistoryRepository):
         return self._repo.is_exists_download_history(enclosure, downloader, download_id)
 
     def is_exists_by_tmdb(self, tmdb_id: str, season_episode: str) -> bool:
+        if not str(tmdb_id).isdigit():
+            return False
         return self._repo.is_exists_download_history_by_tmdb(int(tmdb_id), season_episode)
 
     def is_completed_by_tmdb(self, tmdb_id: str, season_episode: str) -> bool:
+        if not str(tmdb_id).isdigit():
+            return False
         return self._repo.is_completed_download_history_by_tmdb(int(tmdb_id), season_episode)
+
+    def is_completed_by_series(self, series_key: str | None, season_episode: str | None) -> bool:
+        return self._repo.is_completed_download_history_by_series(series_key, season_episode)
+
+    def is_completed_by_identity(
+        self,
+        *,
+        identity_id: str | None,
+        anchor_provider: str | None,
+        anchor_external_id: str | None,
+        season_episode: str | None,
+    ) -> bool:
+        return self._repo.is_completed_download_history_by_identity(
+            identity_id=identity_id,
+            anchor_provider=anchor_provider,
+            anchor_external_id=anchor_external_id,
+            season_episode=season_episode,
+        )
 
     def get_contiguous_completed_episode_by_tmdb(self, tmdb_id, season: int | None, start: int = 1) -> int:
         """查询某季已完成下载的连续集数（重订阅续订用，季包保守记 start）."""
+        if not str(tmdb_id).isdigit():
+            return 0
         return self._repo.get_contiguous_completed_episode_by_tmdb(int(tmdb_id), season, start=start)
+
+    def get_contiguous_completed_episode_by_ref(
+        self,
+        *,
+        identity_id: str | None,
+        anchor_provider: str | None,
+        anchor_external_id: str | None,
+        season: int | None,
+        start: int = 1,
+    ) -> int:
+        return self._repo.get_contiguous_completed_episode_by_ref(
+            identity_id=identity_id,
+            anchor_provider=anchor_provider,
+            anchor_external_id=anchor_external_id,
+            season=season,
+            start=start,
+        )
 
     def insert(self, media_info, downloader: str, download_id: str, save_dir: str) -> None:
         self._repo.insert_download_history(media_info, downloader, download_id, save_dir)
@@ -50,6 +91,28 @@ class DownloadHistoryRepositoryAdapter(IDownloadHistoryRepository):
             return []
         return [entity for entity in [DownloadHistoryEntity.from_orm(r) for r in rows] if entity is not None]
 
+    def get_by_tmdb(self, tmdb_id: int | str | None) -> list[DownloadHistoryEntity]:
+        rows = self._repo.get_download_history_by_tmdb(tmdb_id)
+        if not rows:
+            return []
+        return [entity for entity in [DownloadHistoryEntity.from_orm(r) for r in rows] if entity is not None]
+
+    def get_by_identity(
+        self,
+        *,
+        identity_id: str | None = None,
+        anchor_provider: str | None = None,
+        anchor_external_id: str | None = None,
+    ) -> list[DownloadHistoryEntity]:
+        rows = self._repo.get_download_history_by_identity(
+            identity_id=identity_id,
+            anchor_provider=anchor_provider,
+            anchor_external_id=anchor_external_id,
+        )
+        if not rows:
+            return []
+        return [entity for entity in [DownloadHistoryEntity.from_orm(r) for r in rows] if entity is not None]
+
     def get_by_path(self, path: str) -> DownloadHistoryEntity | None:
         row = self._repo.get_download_history_by_path(path)
         if not row:
@@ -64,13 +127,21 @@ class DownloadHistoryRepositoryAdapter(IDownloadHistoryRepository):
 
     # 兼容旧Repository方法名
     def insert_download_history(
-        self, media_info, downloader: str, download_id: str, save_dir: str, user_id: int | None = None
-    ) -> None:
-        self._repo.insert_download_history(media_info, downloader, download_id, save_dir, user_id=user_id)
+        self,
+        media_info,
+        downloader: str,
+        download_id: str,
+        save_dir: str,
+        user_id: int | None = None,
+        state: str = "downloading",
+    ) -> int | None:
+        return self._repo.insert_download_history(
+            media_info, downloader, download_id, save_dir, user_id=user_id, state=state
+        )
 
     # 兼容旧Repository方法名
-    def get_download_history(self, date=None, hid=None, num=30, page=1, user=None):
-        return self._repo.get_download_history(date=date, hid=hid, num=num, page=page, user=user)
+    def get_download_history(self, date=None, hid=None, num=30, page=1, user=None, keyword=None):
+        return self._repo.get_download_history(date=date, hid=hid, num=num, page=page, user=user, keyword=keyword)
 
     # 兼容旧Repository方法名
     def get_download_history_by_title(self, title: str):
@@ -89,6 +160,21 @@ class DownloadHistoryRepositoryAdapter(IDownloadHistoryRepository):
     def get_by_id(self, download_id: str):
         return self._repo.get_download_history_by_id(download_id)
 
+    def get_download_history_by_row_id(self, history_id: int):
+        return self._repo.get_download_history_by_row_id(history_id)
+
+    def update_download_history_task(
+        self,
+        history_id: int,
+        download_id: str,
+        save_dir: str,
+        state: str = "downloading",
+        media_info=None,
+    ) -> bool:
+        return self._repo.update_download_history_task(
+            history_id, download_id, save_dir, state=state, media_info=media_info
+        )
+
     def is_exists_download_history_by_tmdb(self, tmdb_id, season_episode):
         return self._repo.is_exists_download_history_by_tmdb(int(tmdb_id), season_episode)
 
@@ -101,6 +187,25 @@ class DownloadHistoryRepositoryAdapter(IDownloadHistoryRepository):
 
     def count_download_history_by_path(self, path: str) -> int:
         return self._repo.count_download_history_by_path(path)
+
+    def has_active_download_for_media(
+        self,
+        *,
+        identity_id: str | None = None,
+        anchor_provider: str | None = None,
+        anchor_external_id: str | None = None,
+        tmdb_id: str | int | None = None,
+        series_key: str | None = None,
+        season_episode: str | None = None,
+    ) -> bool:
+        return self._repo.has_active_download_for_media(
+            identity_id=identity_id,
+            anchor_provider=anchor_provider,
+            anchor_external_id=anchor_external_id,
+            tmdb_id=tmdb_id,
+            series_key=series_key,
+            season_episode=season_episode,
+        )
 
     def get_active_downloads(self) -> list[DownloadHistoryEntity]:
         rows = self._repo.get_active_downloads()
@@ -116,6 +221,21 @@ class DownloadHistoryRepositoryAdapter(IDownloadHistoryRepository):
         if not items:
             return
         self._repo.batch_update_download_state(items)
+
+    def delete_by_identity(
+        self,
+        *,
+        identity_id: str | None,
+        anchor_provider: str | None,
+        anchor_external_id: str | None,
+        season_prefix: str | None = None,
+    ) -> int:
+        return self._repo.delete_download_history_by_identity(
+            identity_id=identity_id,
+            anchor_provider=anchor_provider,
+            anchor_external_id=anchor_external_id,
+            season_prefix=season_prefix,
+        )
 
     def delete_by_tmdb(self, tmdb_id: str, season_prefix: str | None = None) -> int:
         return self._repo.delete_download_history_by_tmdb(tmdb_id, season_prefix)

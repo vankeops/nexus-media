@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 import log
 from app.domain.enums import IdentifyStatus
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.media.identity.builder import get_identity_builder
 from app.media.identity.graph import get_edition_graph
 from app.media.identity.index import get_alias_index
@@ -110,7 +110,7 @@ class IdentityResolver:
         if match_media and target_names and names:
             matched = [self._strict(n, target_names) for n in names]
             if all(matched):
-                tmdb_id = int(match_media.tmdb_id) if match_media.tmdb_id else 0
+                tmdb_id = int(match_media.tmdb_id) if str(match_media.tmdb_id or "").isdigit() else 0
                 info = self._build_media_info(group, tmdb_id=tmdb_id, from_media=match_media)
                 return ResolveResult(
                     IdentifyStatus.HIT,
@@ -305,7 +305,7 @@ class IdentityResolver:
 
     def _learn_work(self, info) -> None:
         """外部解析命中后回写最小 Work 元数据（完成冷→热闭环，避免同作品重复外部解析）"""
-        if not info or not getattr(info, "tmdb_id", None):
+        if not info or not str(getattr(info, "tmdb_id", "") or "").isdigit():
             return
         tmdb_id = int(info.tmdb_id)
         if self.index.get_work("tmdb", tmdb_id):
@@ -315,7 +315,7 @@ class IdentityResolver:
         work = Work(
             source="tmdb",
             work_id=tmdb_id,
-            media_type="anime" if mtype == MediaType.ANIME else (mtype.value if mtype else "tv"),
+            media_type="anime" if mtype == ProviderMediaType.ANIME else (mtype.value if mtype else "tv"),
             year=int(year_str) if year_str.isdigit() else None,
             official_titles=[n for n in (getattr(info, "title", None), getattr(info, "original_title", None)) if n],
             aliases=[
@@ -329,7 +329,9 @@ class IdentityResolver:
 
     @staticmethod
     def _strict(name: str, target_names: list[str]) -> bool:
-        n = normalize_text(name)
+        # 去除发布站前缀（如「【高清影视之家】片名」），避免把噪声当成区分信息
+        cleaned = re.sub(r"^\s*(?:[【\[][^】\]]*[】\]]\s*)+", "", str(name or ""))
+        n = normalize_text(cleaned)
         if not n:
             return False
         return any(n == normalize_text(t) for t in target_names if t)
@@ -340,14 +342,20 @@ class IdentityResolver:
         m_type = getattr(match_media, "type", None)
         g_type = group.get("type")
         if g_type and m_type and g_type != m_type:
-            if not ({g_type, m_type} <= {MediaType.TV, MediaType.ANIME}):
+            if not ({g_type, m_type} <= {ProviderMediaType.SERIES, ProviderMediaType.ANIME}):
                 return False
         g_year = str(group.get("year") or "")
         m_year = str(getattr(match_media, "year", "") or "")
-        return not (g_year and m_year and g_year != m_year)
+        if not (g_year and m_year and g_year != m_year):
+            return True
+        # 剧集/动漫跨季、发行年与首播年不同，不作为硬冲突（与旧 BatchIdentifier 一致）
+        return m_type in (ProviderMediaType.SERIES, ProviderMediaType.ANIME) or g_type in (
+            ProviderMediaType.SERIES,
+            ProviderMediaType.ANIME,
+        )
 
     def _target_names(self, match_media: MediaInfo | None) -> list[str]:
-        if not match_media or not getattr(match_media, "tmdb_id", None):
+        if not match_media or not str(getattr(match_media, "tmdb_id", "") or "").isdigit():
             return []
         tmdb_id = int(match_media.tmdb_id)
         cache = getattr(self, "_target_names_cache", None)
@@ -366,7 +374,7 @@ class IdentityResolver:
             if n
         ]
         try:
-            extra = self.media.get_all_names(match_media.tmdb_id, match_media.type or MediaType.TV) or []
+            extra = self.media.get_all_names(match_media.tmdb_id, match_media.type or ProviderMediaType.SERIES) or []
             for n in extra:
                 if n and n not in names:
                     names.append(n)
@@ -406,7 +414,7 @@ class IdentityResolver:
             info.type = info.type or getattr(from_media, "type", None)
             info.title = getattr(from_media, "title", None)
             info.original_title = getattr(from_media, "original_title", None)
-            info.tmdb_info = getattr(from_media, "tmdb_info", None) or {}
+            info.provider_data = getattr(from_media, "provider_data", None) or {}
             info.poster_path = getattr(from_media, "poster_path", None)
             info.backdrop_path = getattr(from_media, "backdrop_path", None)
         elif work is not None:
@@ -417,7 +425,7 @@ class IdentityResolver:
                     info.original_title = work.official_titles[1]
             info.year = info.year or (str(work.year) if work.year else None)
             if tmdb_id:
-                info.tmdb_info = {"id": tmdb_id, "title": info.title, "year": info.year}
+                info.provider_data = {"id": tmdb_id, "title": info.title, "year": info.year}
         return info
 
 

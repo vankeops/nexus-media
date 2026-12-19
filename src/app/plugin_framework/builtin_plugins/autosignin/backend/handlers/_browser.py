@@ -3,6 +3,7 @@
 import re
 import threading
 import time
+import uuid
 
 from lxml import etree
 
@@ -16,7 +17,7 @@ from app.infrastructure.chrome.challenge import (
 from app.sites.siteconf import SiteConf
 from app.sites.utils import is_logged_in
 from app.utils import ExceptionUtils
-from app.utils.browser_mode import get_chrome_server_url
+from app.utils.browser_mode import browser_site_key, get_chrome_server_url
 
 from .base import SigninResult, SiteSigninContext, SiteSigninHandler
 
@@ -59,8 +60,15 @@ class BrowserSigninHandler(SiteSigninHandler):
         try:
             lab = settings.get("laboratory") or {}
             fp_profile_id = str(lab.get("chrome_fp_profile_id") or "") or None
-            with BrowserSession(site_key=site, server_url=server_url, fp_profile_id=fp_profile_id) as session:
-                result = session.navigate(home_url, cookie=ctx.cookie)
+            with BrowserSession(
+                site_key=browser_site_key(ctx.raw, ctx.site_url),
+                server_url=server_url,
+                fp_profile_id=fp_profile_id,
+                cleanup_auto_tabs=True,
+                slot_timeout=180.0,
+            ) as session:
+                tab_name = f"auto_login_{uuid.uuid4().hex[:8]}"
+                result = session.navigate(home_url, tab_name=tab_name, cookie=ctx.cookie)
                 html_text = result.get("html", "") or ""
                 if not html_text:
                     return SigninResult.fail(site, "无法打开网站")
@@ -69,7 +77,7 @@ class BrowserSigninHandler(SiteSigninHandler):
                     return SigninResult.fail(site, f"挑战未通过: {html_text[:100]}")
                 html_text = self._wait_embedded_turnstile(session, html_text)
                 if has_pending_turnstile(html_text):
-                    return SigninResult.fail(site, "人机验证未完成（Cloudflare Turnstile 未通过），请稍后重试")
+                    return SigninResult.fail(site, self._turnstile_failure_reason(html_text))
                 if not is_logged_in(html_text):
                     return SigninResult.fail(site, SigninResult.COOKIE_EXPIRED)
                 return SigninResult.login_refresh(site)
@@ -82,11 +90,18 @@ class BrowserSigninHandler(SiteSigninHandler):
             # 使用用户真实浏览器指纹画像（实验室默认画像），提高 Turnstile 等人机验证通过率
             lab = settings.get("laboratory") or {}
             fp_profile_id = str(lab.get("chrome_fp_profile_id") or "") or None
-            with BrowserSession(site_key=site, server_url=server_url, fp_profile_id=fp_profile_id) as session:
+            with BrowserSession(
+                site_key=browser_site_key(ctx.raw, ctx.site_url),
+                server_url=server_url,
+                fp_profile_id=fp_profile_id,
+                cleanup_auto_tabs=True,
+                slot_timeout=180.0,
+            ) as session:
+                tab_name = f"auto_signin_{uuid.uuid4().hex[:8]}"
                 # 优先直接访问签到页：GET attendance 即完成签到，无需首页查找+点击，
                 # 且等待签到页自身的 WAF/雷池挑战清除后再判定，避免误报失败
                 attendance_url = self._resolve_attendance_url(home_url)
-                result = session.navigate(attendance_url, cookie=ctx.cookie)
+                result = session.navigate(attendance_url, tab_name=tab_name, cookie=ctx.cookie)
                 html_text = result.get("html", "") or ""
                 if not html_text:
                     return SigninResult.fail(site, "无法打开网站")
@@ -97,7 +112,7 @@ class BrowserSigninHandler(SiteSigninHandler):
                 if has_pending_turnstile(html_text) and not (
                     self._already_signed(html_text) or self._success(html_text)
                 ):
-                    return SigninResult.fail(site, "人机验证未完成（Cloudflare Turnstile 未通过），请稍后重试")
+                    return SigninResult.fail(site, self._turnstile_failure_reason(html_text))
 
                 if self._already_signed(html_text):
                     return SigninResult.already(site)
@@ -108,7 +123,7 @@ class BrowserSigninHandler(SiteSigninHandler):
 
                 # 直接访问未生效（可能需要表单/按钮提交），回退首页查找签到按钮
                 self._plugin_ctx.info(f"{site} 直接访问签到页未生效，回退首页查找签到按钮")
-                result = session.navigate(home_url, cookie=ctx.cookie)
+                result = session.navigate(home_url, tab_name=tab_name, cookie=ctx.cookie)
                 html_text = result.get("html", "") or ""
                 if not html_text:
                     return SigninResult.fail(site, "无法打开网站")
@@ -136,6 +151,8 @@ class BrowserSigninHandler(SiteSigninHandler):
                     return SigninResult.already(site)
                 if self._two_factor(html_text):
                     return SigninResult.fail(site, "需要两步验证")
+                if has_pending_turnstile(html_text):
+                    return SigninResult.fail(site, self._turnstile_failure_reason(html_text))
                 if self._error(html_text):
                     return SigninResult.fail(site, "页面显示错误")
                 return SigninResult.fail(site, "浏览器签到失败，未知原因")
@@ -165,7 +182,23 @@ class BrowserSigninHandler(SiteSigninHandler):
             html_text = session.html()
             if not has_pending_turnstile(html_text):
                 return html_text
+            if BrowserSigninHandler._turnstile_failure_reason(html_text) != (
+                "人机验证未完成（Cloudflare Turnstile 未通过），请稍后重试"
+            ):
+                return html_text
         return html_text
+
+    @staticmethod
+    def _turnstile_failure_reason(html_text: str) -> str:
+        """区分 Turnstile 资源加载失败、验证过期与普通未通过."""
+        text = html_text or ""
+        if "验证程序长时间未加载完成" in text or ("challenges.cloudflare.com" in text and "代理规则" in text):
+            return "Turnstile 资源加载失败（challenges.cloudflare.com 不可达），请检查浏览器代理/网络规则"
+        if "验证已过期" in text or "verification expired" in text.lower() or "验证已失效" in text:
+            return "Turnstile 验证已过期，请稍后重试"
+        if "验证失败，请重试" in text or "verification failed" in text.lower():
+            return "Turnstile 验证失败，请稍后重试"
+        return "人机验证未完成（Cloudflare Turnstile 未通过），请稍后重试"
 
     @staticmethod
     def _wait_page_stable(session: BrowserSession) -> str:

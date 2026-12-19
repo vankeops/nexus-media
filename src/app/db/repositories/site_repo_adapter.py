@@ -56,6 +56,25 @@ class SiteRepositoryAdapter(ISiteRepository):
             rss_uses=entity.rss_uses or "",
         )
 
+    def update_with_credentials(self, entity: SiteEntity, credentials: dict[str, dict] | None) -> None:
+        """站点与凭据在同一个数据库事务内更新."""
+        if not entity.id:
+            raise ValueError("Entity ID is required for update")
+        self._repo.update_config_site(
+            tid=entity.id,
+            name=entity.name,
+            site_pri=str(entity.pri),
+            rssurl=entity.rss_url or "",
+            signurl=entity.sign_url or "",
+            cookie=entity.cookie or "",
+            api_key=entity.api_key or "",
+            bearer_token=entity.bearer_token or "",
+            headers=entity.headers or "",
+            note=JsonUtils.dumps(entity.note) if entity.note else "",
+            rss_uses=entity.rss_uses or "",
+            credentials=credentials,
+        )
+
     def update(self, entity: SiteEntity) -> None:
         """更新站点"""
         if not entity.id:
@@ -81,6 +100,12 @@ class SiteRepositoryAdapter(ISiteRepository):
     def update_cookie_ua(self, site_id: int, cookie: str, ua: str | None = None) -> None:
         """更新站点Cookie和UA"""
         self._repo.update_site_cookie_ua(site_id, cookie, ua)
+
+    def get_site_api_credentials_map(self) -> dict[int, dict[str, dict]]:
+        return self._repo.get_site_api_credentials_map()
+
+    def upsert_site_api_credentials(self, site_id: int, profile: str, data: dict | None) -> None:
+        self._repo.upsert_site_api_credentials(site_id, profile, data)
 
     def get_site_user_statistics(self, strict_urls: list | None = None, num: int = 100) -> list[SITEUSERINFOSTATS]:
         return self._repo.get_site_user_statistics(strict_urls=strict_urls, num=num)
@@ -198,7 +223,7 @@ class SiteRepositoryImpl(BaseRepository):
 
     def get_by_id(self, site_id: int) -> SiteEntity | None:
         with self.session() as db:
-            orm = db.query(CONFIGSITE).filter(int(site_id) == CONFIGSITE.ID).first()
+            orm = db.query(CONFIGSITE).filter(CONFIGSITE.ID == int(site_id)).first()
             return SiteEntity.from_orm(orm) if orm else None
 
     def list_all(self) -> list[SiteEntity]:
@@ -208,7 +233,7 @@ class SiteRepositoryImpl(BaseRepository):
 
     def list_by_name(self, name: str) -> list[SiteEntity]:
         with self.session() as db:
-            orm_list = db.query(CONFIGSITE).filter(name == CONFIGSITE.NAME).all()
+            orm_list = db.query(CONFIGSITE).filter(CONFIGSITE.NAME == name).all()
             return [SiteEntity.from_orm(orm) for orm in orm_list]
 
     def insert(self, entity: SiteEntity) -> None:
@@ -233,7 +258,7 @@ class SiteRepositoryImpl(BaseRepository):
             raise ValueError("Entity ID is required")
 
         with self.session() as db:
-            db.query(CONFIGSITE).filter(int(entity.id) == CONFIGSITE.ID).update(
+            db.query(CONFIGSITE).filter(CONFIGSITE.ID == int(entity.id)).update(
                 {
                     "NAME": entity.name,
                     "PRI": entity.pri,
@@ -250,11 +275,11 @@ class SiteRepositoryImpl(BaseRepository):
 
     def delete(self, site_id: int) -> None:
         with self.session() as db:
-            db.query(CONFIGSITE).filter(int(site_id) == CONFIGSITE.ID).delete()
+            db.query(CONFIGSITE).filter(CONFIGSITE.ID == int(site_id)).delete()
 
     def update_cookie_ua(self, site_id: int, cookie: str, ua: str | None = None) -> None:
         with self.session() as db:
-            rec = db.query(CONFIGSITE).filter(int(site_id) == CONFIGSITE.ID).first()
+            rec = db.query(CONFIGSITE).filter(CONFIGSITE.ID == int(site_id)).first()
             if rec:
                 note = {}
                 if rec.NOTE:
@@ -264,6 +289,6 @@ class SiteRepositoryImpl(BaseRepository):
                         note = {}
                 if ua:
                     note["ua"] = ua
-                db.query(CONFIGSITE).filter(int(site_id) == CONFIGSITE.ID).update(
+                db.query(CONFIGSITE).filter(CONFIGSITE.ID == int(site_id)).update(
                     {"COOKIE": cookie, "NOTE": JsonUtils.dumps(note)}
                 )

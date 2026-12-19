@@ -20,7 +20,14 @@ class ISubscribeMovieRepository(Protocol):
         """查询订阅电影列表"""
         ...
 
-    def get_id(self, title: str, year: str | None = None, tmdbid: str | None = None) -> str | int | None:
+    def get_id(
+        self,
+        title: str,
+        year: str | None = None,
+        tmdbid: str | None = None,
+        user_id: int | None = None,
+        content_profile: str | None = None,
+    ) -> str | int | None:
         """获取订阅电影ID"""
         ...
 
@@ -38,6 +45,10 @@ class ISubscribeMovieRepository(Protocol):
 
     def update_state(self, title: str | None, year: str | None, rssid: int | None, state: str) -> None:
         """更新状态"""
+        ...
+
+    def schedule_rate_limit_retry(self, rssid: int | None, delay_seconds: int) -> None:
+        """限流后退避重试"""
         ...
 
     def update_filter_order(self, rssid: int, res_order: int) -> None:
@@ -74,7 +85,7 @@ class ISubscribeMovieRepository(Protocol):
 
     def delete(
         self, title: str | None = None, year: str | None = None, rssid: int | None = None, tmdbid: str | None = None
-    ) -> None:
+    ) -> int:
         """删除订阅电影"""
         ...
 
@@ -87,12 +98,18 @@ class ISubscribeTvRepository(Protocol):
         ...
 
     def get_id(
-        self, title: str, year: str | None = None, season: str | None = None, tmdbid: str | None = None
+        self,
+        title: str,
+        year: str | None = None,
+        season: int | str | None = None,
+        tmdbid: str | None = None,
+        user_id: int | None = None,
+        content_profile: str | None = None,
     ) -> str | int | None:
         """获取订阅剧集ID"""
         ...
 
-    def is_exists(self, title: str, year: str, season: str | None = None) -> bool:
+    def is_exists(self, title: str, year: str, season_number: int | None = None) -> bool:
         """判断订阅剧集是否存在"""
         ...
 
@@ -115,16 +132,20 @@ class ISubscribeTvRepository(Protocol):
         ...
 
     def update_state(
-        self, title: str | None, year: str | None, season: str | None, rssid: int | None, state: str
+        self, title: str | None, year: str | None, season: int | str | None, rssid: int | None, state: str
     ) -> None:
         """更新状态"""
+        ...
+
+    def schedule_rate_limit_retry(self, rssid: int | None, delay_seconds: int) -> None:
+        """限流后退避重试"""
         ...
 
     def update_lack(
         self,
         title: str | None,
         year: str | None,
-        season: str | None,
+        season: int | str | None,
         rssid: int | None,
         lack_episodes: list[int] | None,
     ) -> None:
@@ -168,8 +189,12 @@ class ISubscribeTvRepository(Protocol):
         ...
 
     def delete(
-        self, title: str | None = None, season: str | None = None, rssid: int | None = None, tmdbid: str | None = None
-    ) -> None:
+        self,
+        title: str | None = None,
+        season: int | str | None = None,
+        rssid: int | None = None,
+        tmdbid: str | None = None,
+    ) -> int:
         """删除订阅剧集"""
         ...
 
@@ -209,7 +234,7 @@ class ISubscribeHistoryRepository(Protocol):
         """判断是否存在"""
         ...
 
-    def check_exists(self, type_str: str, name: str, year: str, season: str) -> bool:
+    def check_exists(self, type_str: str, name: str, year: str, season: int | str | None) -> bool:
         """检查是否存在"""
         ...
 
@@ -222,7 +247,7 @@ class ISubscribeHistoryRepository(Protocol):
         tmdbid: str,
         image: str,
         desc: str,
-        season: str | None = None,
+        season: int | str | None = None,
         total: int | None = None,
         start: int | None = None,
     ) -> None:

@@ -2,17 +2,47 @@
 
 import re
 import uuid
+from typing import Any, cast
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 
 from app.domain.enums import ProgressKey, SyncType
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.services.transfer.cleanup_service import TransferCleanupService
 from app.services.transfer.existence_checker import MediaExistenceChecker
 from app.services.transfer.filetransfer_service import FileTransferService
 from app.services.transfer.history_manager import TransferHistoryManager
 from app.services.transfer.path_resolver import TransferPathResolver
+
+
+class _MediaGatewayAdapter:
+    def __init__(self, media):
+        self.media = media
+
+    def details(self, provider, external_id, *, media_type=None, **kwargs):
+        return self.media.get_tmdb_info(mtype=media_type, tmdbid=external_id, **kwargs)
+
+    def cached_details(self, provider, external_id, *, media_type=None, **kwargs):
+        return self.media.get_tmdb_info(mtype=media_type, tmdbid=external_id)
+
+    def provider_is_virtual(self, provider):
+        return provider == "content_id"
+
+    def provider_descriptor(self, provider):
+        return None
+
+    def latest_snapshot_for_media(self, media, **kwargs):
+        return None
+
+    def compose_for_media(self, media, **kwargs):
+        return None
+
+    def identify_anchor(self, media, **kwargs):
+        return False
+
+    def lookup(self, *args, **kwargs):
+        return self.media.lookup(*args, **kwargs)
 
 
 class TestTransferPathResolver:
@@ -128,13 +158,13 @@ class TestTransferPathResolver:
 
     def test_get_best_target_path_single(self):
         resolver = TransferPathResolver(movie_path=["/movies"])
-        assert resolver.get_best_target_path(MediaType.MOVIE) == "/movies"
+        assert resolver.get_best_target_path(ProviderMediaType.MOVIE) == "/movies"
 
     def test_get_best_target_path_by_commonpath(self):
         resolver = TransferPathResolver(
             movie_path=["/data/movies", "/backup/movies"],
         )
-        result = resolver.get_best_target_path(MediaType.MOVIE, in_path="/data/downloads")
+        result = resolver.get_best_target_path(ProviderMediaType.MOVIE, in_path="/data/downloads")
         assert result == "/data/movies"
 
     def test_is_target_dir_path(self):
@@ -164,7 +194,7 @@ class TestMediaExistenceChecker:
 
         checker = MediaExistenceChecker(resolver)
         media = MagicMock()
-        media.type = MediaType.MOVIE
+        media.type = ProviderMediaType.MOVIE
 
         with patch("os.path.exists", return_value=False):
             dir_exist, dir_path, file_exist, file_path = checker.is_media_exists("/movies", media)
@@ -181,7 +211,7 @@ class TestMediaExistenceChecker:
 
         checker = MediaExistenceChecker(resolver)
         media = MagicMock()
-        media.type = MediaType.MOVIE
+        media.type = ProviderMediaType.MOVIE
 
         with patch("os.path.exists", side_effect=lambda p: ".mp4" in p):
             dir_exist, dir_path, file_exist, file_path = checker.is_media_exists("/movies", media)
@@ -199,7 +229,7 @@ class TestMediaExistenceChecker:
 
         checker = MediaExistenceChecker(resolver)
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
         media.get_season_list.return_value = [1]
         media.get_episode_list.return_value = [1]
 
@@ -220,7 +250,7 @@ class TestMediaExistenceChecker:
         media_service = MagicMock()
         checker = MediaExistenceChecker(resolver, media_service=media_service)
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
         media.get_season_list.return_value = [8]
         media.get_episode_list.return_value = [7]
 
@@ -237,7 +267,7 @@ class TestMediaExistenceChecker:
         media_service = MagicMock()
         checker = MediaExistenceChecker(resolver, media_service=media_service)
         media = MagicMock()
-        media.type = MediaType.MOVIE
+        media.type = ProviderMediaType.MOVIE
 
         with patch("os.path.exists", return_value=False):
             checker.is_media_exists("/movies", media)
@@ -255,7 +285,7 @@ class TestMediaExistenceChecker:
         media_service = MagicMock()
         checker = MediaExistenceChecker(resolver, media_service=media_service)
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
 
         checker.get_no_exists_medias(media, meta_info_fn=MagicMock(), season=8, total_num=1)
 
@@ -311,7 +341,7 @@ class TestTransferCleanupService:
         backend = MagicMock()
         backend.exists.return_value = True
 
-        with patch.object(cleanup, "_resolve_backend_by_id", return_value=backend):
+        with patch.object(cleanup._files, "resolve_backend_by_id", return_value=backend):
             cleanup.delete_media_file("/movies", "movie.mp4", "local")
 
         backend.remove.assert_called_once()
@@ -332,7 +362,7 @@ class TestTransferCleanupService:
         backend = MagicMock()
         backend.exists.return_value = False
 
-        with patch.object(cleanup, "_resolve_backend_by_id", return_value=backend):
+        with patch.object(cleanup._files, "resolve_backend_by_id", return_value=backend):
             with pytest.raises(ResourceNotFoundError):
                 cleanup.delete_media_file("/movies", "movie.mp4", "local")
 
@@ -359,8 +389,137 @@ class TestTransferCleanupService:
             mock_delete.return_value = (True, "deleted")
             cleanup.delete_history([1], flag="del_source")
 
-        history.delete_transfer_logs.assert_called_once_with([1])
+        # 删除源文件必须保留历史，避免同步任务把仍在下载目录的源文件重新转移。
+        history.delete_transfer_logs.assert_not_called()
         mock_delete.assert_called_once_with("/src", "file.mkv")
+
+    def test_delete_records_only_removes_database_rows(self):
+        history = MagicMock()
+        record = MagicMock()
+        record.ID = 1
+        record.SOURCE_PATH = "/src"
+        record.SOURCE_FILENAME = "file.mkv"
+        history.get_transfer_info_by_id.return_value = record
+        cleanup = TransferCleanupService(
+            history,
+            MagicMock(),
+            media_service=MagicMock(),
+            message=MagicMock(),
+            event_bus=MagicMock(),
+        )
+
+        with patch.object(cleanup, "delete_media_file") as mock_delete:
+            result = cleanup.delete_records([1])
+
+        assert result == [{"id": 1, "status": "deleted", "message": ""}]
+        history.delete_transfer_logs.assert_called_once_with([1])
+        history.delete_transfer_blacklist.assert_called_once_with("/src/file.mkv")
+        mock_delete.assert_not_called()
+
+    def test_delete_record_files_keeps_history_and_updates_state(self, tmp_path):
+        source = tmp_path / "source.mkv"
+        source.write_bytes(b"x")
+        dest_dir = tmp_path / "library"
+        dest_dir.mkdir()
+        dest = dest_dir / "dest.mkv"
+        dest.write_bytes(b"x")
+
+        history = MagicMock()
+        record = MagicMock()
+        record.ID = 7
+        record.SOURCE_PATH = str(tmp_path)
+        record.SOURCE_FILENAME = "source.mkv"
+        record.DEST_PATH = str(dest_dir)
+        record.DEST_FILENAME = "dest.mkv"
+        record.DST_BACKEND = "local"
+        record.SOURCE_STATE = "present"
+        record.DEST_STATE = "present"
+        record.SOURCE_DELETED_AT = None
+        record.DEST_DELETED_AT = None
+        record.SOURCE = "local"
+        record.media_type = "movie"
+        record.CATEGORY = "movie"
+        record.TITLE = "Movie"
+        record.YEAR = "2024"
+        record.tmdb_id = 1
+        record.SEASON_EPISODE = ""
+        record.DEST = ""
+        history.get_transfer_info_by_id.return_value = record
+
+        cleanup = TransferCleanupService(
+            history,
+            MagicMock(is_target_dir_path=lambda _path: True),
+            media_service=MagicMock(),
+            message=MagicMock(),
+            event_bus=MagicMock(),
+        )
+
+        result = cleanup.delete_record_files([7], ["source"])
+
+        assert not source.exists()
+        assert dest.exists()
+        assert result[0]["status"] == "deleted"
+        history.delete_transfer_logs.assert_not_called()
+        kwargs = history.update_transfer_file_state.call_args.kwargs
+        assert kwargs["source_state"] == "deleted"
+        assert kwargs["source_deleted_at"]
+
+    def test_check_record_files_persists_checked_at(self, tmp_path):
+        source = tmp_path / "present.mkv"
+        source.write_bytes(b"x")
+
+        history = MagicMock()
+        record = MagicMock()
+        record.ID = 10
+        record.SOURCE_PATH = str(tmp_path)
+        record.SOURCE_FILENAME = "present.mkv"
+        record.DEST_PATH = ""
+        record.DEST_FILENAME = ""
+        record.SOURCE_STATE = "present"
+        record.DEST_STATE = "unknown"
+        record.SOURCE_DELETED_AT = None
+        record.DEST_DELETED_AT = None
+        record.DEST = ""
+        history.get_transfer_info_by_id.return_value = record
+
+        cleanup = TransferCleanupService(
+            history,
+            MagicMock(),
+            media_service=MagicMock(),
+            message=MagicMock(),
+            event_bus=MagicMock(),
+        )
+
+        result = cleanup.check_record_files([10])
+
+        assert result[0]["state"] == "present"
+        assert any(call.kwargs.get("files_checked_at") for call in history.update_transfer_file_state.call_args_list)
+
+    def test_delete_record_files_skips_missing_file(self, tmp_path):
+        history = MagicMock()
+        record = MagicMock()
+        record.ID = 8
+        record.SOURCE_PATH = str(tmp_path)
+        record.SOURCE_FILENAME = "missing.mkv"
+        record.SOURCE_STATE = "present"
+        record.SOURCE_DELETED_AT = None
+        record.DEST_PATH = ""
+        record.DEST_FILENAME = ""
+        history.get_transfer_info_by_id.return_value = record
+
+        cleanup = TransferCleanupService(
+            history,
+            MagicMock(),
+            media_service=MagicMock(),
+            message=MagicMock(),
+            event_bus=MagicMock(),
+        )
+
+        result = cleanup.delete_record_files([8], ["source"])
+
+        assert result[0]["status"] == "skipped"
+        history.delete_transfer_logs.assert_not_called()
+        history.update_transfer_file_state.assert_called_once_with(8, source_state="missing", source_deleted_at=None)
 
 
 class TestFileTransferService:
@@ -397,8 +556,10 @@ class TestFileTransferService:
 
             mock_engine = MagicMock()
 
+            media_service = MagicMock()
             service = FileTransferService(
-                media_service=MagicMock(),
+                media_service=media_service,
+                metadata_gateway=cast(Any, _MediaGatewayAdapter(media_service)),
                 message=MagicMock(),
                 scrape_queue_service=MagicMock(),
                 thread_executor=MagicMock(),
@@ -440,10 +601,62 @@ class TestFileTransferService:
         assert "没有新文件需要处理" in msg
 
     def test_discover_files_single_media_file(self, mock_service):
-        with patch("os.path.isdir", return_value=False), patch("os.path.exists", return_value=True):
+        with (
+            patch("os.path.isdir", return_value=False),
+            patch("os.path.exists", return_value=True),
+            patch("os.path.getsize", return_value=200 * 1024 * 1024),
+        ):
             bluray, files = mock_service._discover_files("/downloads/movie.mkv", None, (None, False), None)
         assert bluray is None
         assert files == ["/downloads/movie.mkv"]
+
+    def test_discover_files_single_small_file_skipped(self, mock_service):
+        """单个广告/样本文件低于最小限制时不得进入识别与转移."""
+        with (
+            patch("os.path.isdir", return_value=False),
+            patch("os.path.exists", return_value=True),
+            patch("os.path.getsize", return_value=15 * 1024 * 1024),
+        ):
+            bluray, files = mock_service._discover_files("/downloads/ad.mp4", None, (None, False), None)
+        assert bluray is None
+        assert files == []
+
+    def test_discover_files_explicit_small_file_skipped(self, mock_service, tmp_path):
+        """显式文件列表也必须执行最小大小过滤，避免广告文件进入识别."""
+        small = tmp_path / "ad.mp4"
+        small.write_bytes(b"x")
+        big = tmp_path / "movie.mkv"
+        big.write_bytes(b"x" * (151 * 1024 * 1024))
+        bluray, files = mock_service._discover_files(str(tmp_path), [str(small), str(big)], (None, False), None)
+        assert bluray is None
+        assert files == [str(big)]
+
+    def test_discover_files_explicit_incomplete_dir_skipped(self, mock_service, tmp_path):
+        """显式列表中的未完成目录（.xltd）同样跳过."""
+        incomplete = tmp_path / "Movie.mp4"
+        incomplete.mkdir()
+        (incomplete / "part.xltd").write_bytes(b"x")
+        bluray, files = mock_service._discover_files(str(tmp_path), [str(incomplete)], (None, False), None)
+        assert bluray is None
+        assert files == []
+
+    def test_discover_files_xunlei_incomplete_dir(self, mock_service, tmp_path):
+        """迅雷未完成目录（媒体后缀目录 + .xltd）不得进入识别."""
+        source = tmp_path / "incomplete.mp4"
+        source.mkdir()
+        (source / "part.xltd").write_text("", encoding="utf-8")
+        (source / "ad.mp4").write_text("", encoding="utf-8")
+        bluray, files = mock_service._discover_files(str(source), None, (None, False), None)
+        assert bluray is None
+        assert files == []
+
+    def test_filter_obvious_extras_keeps_main_feature(self, mock_service):
+        files = ["/d/Movie.mkv", "/d/Movie.sample.mkv", "/d/Movie-trailer.mkv"]
+        assert mock_service._filter_obvious_extras(files) == ["/d/Movie.mkv"]
+
+    def test_filter_obvious_extras_keeps_list_when_all_are_extras(self, mock_service):
+        files = ["/d/sample.mkv", "/d/trailer.mkv"]
+        assert mock_service._filter_obvious_extras(files) == files
 
     def test_discover_files_directory(self, mock_service):
         with (
@@ -502,6 +715,36 @@ class TestFileTransferService:
         mock_service._event_bus.publish.assert_called()
         mock_service.message.send_transfer_fail_message.assert_called_once()
 
+    def test_transfer_post_process_fills_missing_reason(self, mock_service):
+        """失败分支未写 error_message 时用 alert_messages 兜底，避免上游日志出现空原因."""
+        result = {
+            "total_count": 2,
+            "failed_count": 2,
+            "alert_count": 2,
+            "alert_messages": ["无法识别媒体信息", "无法识别媒体信息"],
+            "message_medias": {},
+            "success_flag": False,
+            "error_message": "",
+        }
+        ok, msg = mock_service._transfer_post_process(result, SyncType.MAN, "/src", "link", False)
+        assert ok is False
+        assert msg == "无法识别媒体信息"
+
+    def test_transfer_post_process_reason_fallback_without_alerts(self, mock_service):
+        """既无 error_message 也无 alert_messages 时，仍给出可读的失败原因."""
+        result = {
+            "total_count": 3,
+            "failed_count": 3,
+            "alert_count": 0,
+            "alert_messages": [],
+            "message_medias": {},
+            "success_flag": False,
+            "error_message": "",
+        }
+        ok, msg = mock_service._transfer_post_process(result, SyncType.MAN, "/src", "link", False)
+        assert ok is False
+        assert msg == "3 个文件转移失败"
+
     def test_transfer_post_process_success_move_cleanup(self, mock_service):
         result = {
             "total_count": 1,
@@ -558,7 +801,7 @@ class TestFileTransferService:
 
         tmdb_info, media_type, dl_season, dl_episode = mock_service._lookup_download_record("/downloads/movie.mkv")
         assert tmdb_info == {"id": 123}
-        assert media_type == MediaType.MOVIE
+        assert media_type == ProviderMediaType.MOVIE
         assert dl_season == 1
         assert dl_episode == 1
 
@@ -572,7 +815,7 @@ class TestFileTransferService:
 
         tmdb_info, media_type, dl_season, dl_episode = mock_service._lookup_download_record("/downloads/show.mkv")
         assert tmdb_info == {"id": 123}
-        assert media_type == MediaType.TV
+        assert media_type == ProviderMediaType.SERIES
         assert dl_season is None
         assert dl_episode is None
 
@@ -621,10 +864,10 @@ class TestFileTransferService:
         unique_path = f"/dl/anime-{uuid.uuid4().hex}"
         media_file = f"{unique_path}/anime.mkv"
         media = MagicMock()
-        media.type = MediaType.ANIME
+        media.type = ProviderMediaType.ANIME
         media.begin_season = 1
         media.begin_episode = None
-        media.tmdb_info = {"id": 1}
+        media.provider_data = {"id": 1}
 
         captured = {}
 
@@ -656,7 +899,7 @@ class TestFileTransferService:
                 SyncType.MAN,
                 unique_path,
                 operation="copy",
-                tmdb_info={"id": 1},
+                provider_data={"id": 1},
                 media_type="tv",
                 season=1,
                 fallback_episode=7,
@@ -669,10 +912,10 @@ class TestFileTransferService:
         unique_path = f"/dl/anime-{uuid.uuid4().hex}"
         media_file = f"{unique_path}/anime.mkv"
         media = MagicMock()
-        media.type = MediaType.ANIME
+        media.type = ProviderMediaType.ANIME
         media.begin_season = 1
         media.begin_episode = 6
-        media.tmdb_info = {"id": 1}
+        media.provider_data = {"id": 1}
 
         captured = {}
 
@@ -704,7 +947,7 @@ class TestFileTransferService:
                 SyncType.MAN,
                 unique_path,
                 operation="copy",
-                tmdb_info={"id": 1},
+                provider_data={"id": 1},
                 media_type="tv",
                 season=1,
                 fallback_episode=7,
@@ -717,11 +960,11 @@ class TestFileTransferService:
         unique_path = f"/dl/anime-{uuid.uuid4().hex}"
         media_file = f"{unique_path}/anime.mkv"
         media = MagicMock()
-        media.type = MediaType.ANIME
+        media.type = ProviderMediaType.ANIME
         media.begin_season = 1
         media.begin_episode = None
         media.tmdb_id = 1
-        media.tmdb_info = {"id": 1}
+        media.provider_data = {"id": 1}
         media.get_title_string.return_value = "Some Anime"
 
         with (
@@ -745,7 +988,7 @@ class TestFileTransferService:
                 SyncType.MAN,
                 unique_path,
                 operation="copy",
-                tmdb_info={"id": 1},
+                provider_data={"id": 1},
                 media_type="tv",
                 season=1,
             )
@@ -757,11 +1000,11 @@ class TestFileTransferService:
         unique_path = f"/dl/anime-{uuid.uuid4().hex}"
         media_file = f"{unique_path}/anime.mkv"
         media = MagicMock()
-        media.type = MediaType.ANIME
+        media.type = ProviderMediaType.ANIME
         media.begin_season = 1
         media.begin_episode = 6
         media.tmdb_id = 1
-        media.tmdb_info = {"id": 1}
+        media.provider_data = {"id": 1}
         media.get_title_string.return_value = "Some Anime"
 
         with (
@@ -785,7 +1028,7 @@ class TestFileTransferService:
                 SyncType.MAN,
                 unique_path,
                 operation="copy",
-                tmdb_info={"id": 1},
+                provider_data={"id": 1},
                 media_type="tv",
                 season=1,
             )
@@ -802,7 +1045,7 @@ class TestFileTransferService:
 class TestTransferPathResolverMultiBackend:
     def _make_media(self):
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
         media.category = "电视剧"
         media.title = "测试剧"
         media.year = 2026
@@ -829,7 +1072,7 @@ class TestTransferPathResolverMultiBackend:
 
         pathlib.Path(f"{dest_b}/测试剧 (2026)/Season 1").mkdir(parents=True)
         result = resolver.get_best_target_path(
-            MediaType.TV, in_path="/data/downloads", media=media, media_service=MagicMock()
+            ProviderMediaType.SERIES, in_path="/data/downloads", media=media, media_service=MagicMock()
         )
         assert result == dest_b
 
@@ -841,7 +1084,7 @@ class TestTransferPathResolverMultiBackend:
         media = self._make_media()
         # 无已存在目录 → 走 commonpath（源路径在 /tv1 下）
         result = resolver.get_best_target_path(
-            MediaType.TV, in_path="/tv1/downloads", media=media, media_service=MagicMock()
+            ProviderMediaType.SERIES, in_path="/tv1/downloads", media=media, media_service=MagicMock()
         )
         assert result == "/tv1"
 
@@ -864,8 +1107,10 @@ class TestTransferReplicateToBackends:
             mock_resolver.unknown_path = []
             mock_res_cls.from_settings.return_value = mock_resolver
 
+            media_service = MagicMock()
             service = FileTransferService(
-                media_service=MagicMock(),
+                media_service=media_service,
+                metadata_gateway=cast(Any, _MediaGatewayAdapter(media_service)),
                 message=MagicMock(),
                 scrape_queue_service=MagicMock(),
                 thread_executor=MagicMock(),
@@ -890,7 +1135,7 @@ class TestTransferReplicateToBackends:
         mock_resolver.list_enabled_dest_backends.return_value = [("/data/tv2", backend_b)]
 
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
 
         mock_queue = MagicMock()
         with patch.object(module, "_get_mirror_queue", return_value=mock_queue):
@@ -913,7 +1158,7 @@ class TestTransferReplicateToBackends:
         mock_resolver.list_enabled_dest_backends.return_value = [("/data/tv2", backend_b)]
 
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
 
         mock_queue = MagicMock()
         with patch.object(module, "_get_mirror_queue", return_value=mock_queue):
@@ -929,7 +1174,7 @@ class TestTransferReplicateToBackends:
         mock_resolver.get_dest_path_by_info.return_value = "/data/tv2/测试剧 (2026)/Season 1"
 
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
 
         with patch("app.services.transfer.filetransfer_service.open", mock_open(read_data=b"data")):
             service._mirror_upload(media, "/data/tv1/S01E01.mkv", None, [("/data/tv2", backend_b)], "S01E01.mkv")
@@ -946,7 +1191,7 @@ class TestTransferReplicateToBackends:
         mock_resolver.get_dest_path_by_info.return_value = "/data/tv2/测试剧 (2026)/Season 1"
 
         media = MagicMock()
-        media.type = MediaType.TV
+        media.type = ProviderMediaType.SERIES
 
         service._mirror_upload(media, "/data/tv1/S01E01.mkv", None, [("/data/tv2", backend_b)], "S01E01.mkv")
 

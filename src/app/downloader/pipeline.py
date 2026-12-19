@@ -22,7 +22,7 @@ from app.events import Event
 from app.events.constants import DOWNLOAD_FAILED, DOWNLOAD_STARTED
 from app.events.payloads import DownloadFailedPayload, DownloadStartedPayload
 from app.infrastructure.thread import ThreadExecutor
-from app.sites.torrent import Torrent
+from app.sites.download.torrent import Torrent
 from app.utils import StringUtils
 from app.utils.json_utils import JsonUtils
 
@@ -81,6 +81,7 @@ class DownloadPipeline:
         file_indices=None,
         file_names=None,
         user_id: int | None = None,
+        history_id: int | None = None,
     ) -> tuple[str | None, str | None, str]:
         """
         执行完整下载流水线
@@ -201,6 +202,7 @@ class DownloadPipeline:
             downloader_id=downloader_id,
             download_id=download_id,
             page_url=media_info.page_url,
+            content=content,
             dl_files_folder=dl_files_folder,
             dl_files=dl_files,
             download_dir=download_dir,
@@ -211,9 +213,11 @@ class DownloadPipeline:
             in_from=in_from,
             user_name=user_name,
             user_id=user_id,
+            history_id=history_id,
         )
 
-        if not media_info.enclosure and file_path:
+        # 清理本次由 URL 下载的临时种子文件；用户上传的 torrent_file 需保留
+        if file_path and not torrent_file:
             with contextlib.suppress(Exception):
                 Torrent(self._site_engine).delete_torrent_file(file_path)
 
@@ -332,6 +336,26 @@ class DownloadPipeline:
 
     # ---------- 阶段2：配置解析 ----------
 
+    def resolve_downloader_id(self, media_info, download_setting=None, downloader_id=None):
+        """在不取种子的情况下解析目标下载器，用于队列准入判断."""
+        if downloader_id:
+            return downloader_id
+        if self._client_factory is None:
+            return None
+        if not download_setting and media_info.site:
+            download_setting = self._sites.get_site_download_setting(media_info.site)
+            if not download_setting:
+                download_setting = self._site_config_repo.get_download_setting(media_info.site)
+        if download_setting == "-2":
+            return None
+        if download_setting:
+            download_attr = self._client_factory.get_download_setting(
+                download_setting
+            ) or self._client_factory.get_download_setting(self._client_factory.default_download_setting_id)
+        else:
+            download_attr = self._client_factory.get_download_setting(self._client_factory.default_download_setting_id)
+        return download_attr.get("downloader") or None
+
     def _stage_resolve(self, media_info, download_setting, downloader_id, tag, is_paused, site_info, torrent_attr):
         if self._client_factory is None:
             return {"download_attr": {}, "downloader_id": downloader_id, "tags": [], "is_paused": is_paused}
@@ -406,7 +430,10 @@ class DownloadPipeline:
         file_indices=None,
         file_names=None,
     ):
-        print_url = content if isinstance(content, str) else url
+        if isinstance(content, bytes) and not Torrent.torrent_has_media(content):
+            log.warn(f"[DownloadPipeline]跳过无媒体文件的种子：{title}")
+            return None
+        print_url = StringUtils.mask_sensitive(content if isinstance(content, str) else url, 200)
         log.info(
             f"[DownloadPipeline]{'添加任务并暂停' if is_paused else '添加任务'}：%s，目录：%s，Url：%s"
             % (title, download_dir, print_url)
@@ -435,6 +462,7 @@ class DownloadPipeline:
         downloader_id,
         download_id,
         page_url,
+        content,
         dl_files_folder,
         dl_files,
         download_dir,
@@ -445,12 +473,18 @@ class DownloadPipeline:
         in_from,
         user_name,
         user_id=None,
+        history_id: int | None = None,
     ):
         if not self._client_factory:
             return
 
         visit_dir = self._client_factory.get_download_visit_dir(download_dir)
         save_dir = subtitle_dir = None
+        # 用实际下载内容判断是否磁力：站点下载接口可能 302 跳转/直接返回 magnet，
+        # 此时 enclosure 仍是原始 http 链接，据此判定会误落 else 分支而删除任务
+        is_magnet = (isinstance(content, str) and content.strip().startswith("magnet:")) or (
+            bool(media_info.enclosure) and media_info.enclosure.startswith("magnet:")
+        )
         if visit_dir:
             if dl_files_folder:
                 save_dir = os.path.join(visit_dir, dl_files_folder)
@@ -458,7 +492,7 @@ class DownloadPipeline:
             elif dl_files:
                 save_dir = os.path.join(visit_dir, dl_files[0])
                 subtitle_dir = visit_dir
-            elif media_info.enclosure and media_info.enclosure.startswith("magnet:"):
+            elif is_magnet:
                 save_dir = visit_dir
                 subtitle_dir = visit_dir
             else:
@@ -471,13 +505,22 @@ class DownloadPipeline:
                 return
 
         try:
-            self._download_history_repo.insert_download_history(
-                media_info=media_info,
-                downloader=downloader_id,
-                download_id=download_id,
-                save_dir=save_dir or "",
-                user_id=user_id,
-            )
+            if history_id:
+                self._download_history_repo.update_download_history_task(
+                    history_id=history_id,
+                    download_id=download_id,
+                    save_dir=save_dir or "",
+                    state="downloading",
+                    media_info=media_info,
+                )
+            else:
+                self._download_history_repo.insert_download_history(
+                    media_info=media_info,
+                    downloader=downloader_id,
+                    download_id=download_id,
+                    save_dir=save_dir or "",
+                    user_id=user_id,
+                )
         except Exception as e:
             log.warn(f"[Pipeline]写入下载历史失败（任务已提交至下载器）: {e}")
 
@@ -498,7 +541,8 @@ class DownloadPipeline:
                 except Exception:
                     log.warn(f"[Pipeline]字幕下载失败: {media_info.title or media_info.org_string}")
 
-            ThreadExecutor(name="subtitle").submit(_download_subtitle)
+            # 使用进程级共享执行器：临时构造会被 __del__ 立即 shutdown(cancel_futures=True) 取消任务
+            ThreadExecutor.named("subtitle").submit(_download_subtitle)
 
         if in_from:
             media_info.user_name = user_name

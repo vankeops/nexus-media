@@ -3,9 +3,11 @@
 支持令牌桶和滑动窗口两种算法，Redis/内存双后端，支持等待模式.
 """
 
+import contextlib
 import re
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections import deque
 
@@ -30,6 +32,11 @@ def _parse_rate(rate: str) -> tuple[float, int]:
 class RateLimitBackend(ABC):
     """限流后端抽象基类."""
 
+    def __init__(self):
+        # 并发限流 state：key -> (信号量, 上限)。默认进程内实现，Redis 后端覆盖为分布式。
+        self._concurrency: dict[str, tuple[threading.BoundedSemaphore, int]] = {}
+        self._concurrency_lock = threading.Lock()
+
     @abstractmethod
     def acquire(self, key: str, rate: float, burst: int, tokens: int, timeout: float | None) -> bool:
         """原子化获取许可.
@@ -45,11 +52,41 @@ class RateLimitBackend(ABC):
     def get_status(self, key: str | None = None) -> dict:
         """获取限流状态."""
 
+    def acquire_concurrency(self, key: str, limit: int, timeout: float | None = None) -> str | None:
+        """并发限流（默认进程内）：限制 key 的同时在途数；``limit <= 0`` 不限制。
+
+        返回释放所需的令牌：获取成功返回非空字符串，不限制返回空串，超时/失败返回 None。
+        """
+        limit = int(limit)
+        if limit <= 0:
+            return ""
+        with self._concurrency_lock:
+            entry = self._concurrency.get(key)
+            if entry is None or entry[1] != limit:
+                entry = (threading.BoundedSemaphore(limit), limit)
+                self._concurrency[key] = entry
+            sem = entry[0]
+        if timeout is None:
+            sem.acquire()
+            return uuid.uuid4().hex
+        return uuid.uuid4().hex if sem.acquire(timeout=timeout) else None
+
+    def release_concurrency(self, key: str, token: str) -> None:
+        """归还并发名额（默认进程内）。"""
+        if not token:
+            return
+        with self._concurrency_lock:
+            entry = self._concurrency.get(key)
+        if entry is not None:
+            with contextlib.suppress(ValueError):
+                entry[0].release()
+
 
 class MemoryTokenBucketBackend(RateLimitBackend):
     """内存令牌桶后端（线程安全）."""
 
     def __init__(self):
+        super().__init__()
         self._buckets: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._stats: dict[str, dict] = {}
@@ -58,7 +95,11 @@ class MemoryTokenBucketBackend(RateLimitBackend):
         deadline = time.time() + timeout if timeout is not None else None
         while True:
             with self._lock:
-                bucket = self._buckets.setdefault(key, {"tokens": burst, "last_update": time.time()})
+                bucket = self._buckets.setdefault(
+                    key, {"tokens": burst, "last_update": time.time(), "rate": rate, "burst": burst}
+                )
+                bucket["rate"] = rate
+                bucket["burst"] = burst
                 self._stats.setdefault(key, {"blocked": 0, "waited": 0})
                 now = time.time()
                 bucket["tokens"] = min(burst, bucket["tokens"] + (now - bucket["last_update"]) * rate)
@@ -84,8 +125,16 @@ class MemoryTokenBucketBackend(RateLimitBackend):
             if key:
                 bucket = self._buckets.get(key, {})
                 stats = self._stats.get(key, {})
+                now = time.time()
+                tokens = float(bucket.get("tokens", 0))
+                if bucket:
+                    tokens = min(
+                        float(bucket.get("burst", 0) or 0),
+                        tokens + (now - float(bucket.get("last_update", now))) * float(bucket.get("rate", 0) or 0),
+                    )
                 return {
-                    "tokens": round(bucket.get("tokens", 0), 2),
+                    "tokens": round(tokens, 2),
+                    "burst": int(bucket.get("burst", 0) or 0),
                     "blocked": stats.get("blocked", 0),
                     "waited": stats.get("waited", 0),
                 }
@@ -98,11 +147,17 @@ class MemoryTokenBucketBackend(RateLimitBackend):
                 for k in self._buckets
             }
 
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._buckets.pop(key, None)
+            self._stats.pop(key, None)
+
 
 class MemorySlidingWindowBackend(RateLimitBackend):
     """内存滑动窗口后端（线程安全）."""
 
     def __init__(self):
+        super().__init__()
         self._windows: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
         self._stats: dict[str, dict] = {}
@@ -174,18 +229,21 @@ class RedisTokenBucketBackend(RateLimitBackend):
     current_tokens = math.min(burst, current_tokens + (now - last_update) * rate / 1000.0)
     if current_tokens >= tokens then
         current_tokens = current_tokens - tokens
-        redis.call('HMSET', key, 'tokens', current_tokens, 'last_update', now)
+        redis.call('HMSET', key, 'tokens', current_tokens, 'last_update', now, 'rate', rate, 'burst', burst)
         redis.call('EXPIRE', key, math.ceil(burst / rate * 1000) + 1)
         return 1
     else
-        redis.call('HMSET', key, 'tokens', current_tokens, 'last_update', now)
+        redis.call('HMSET', key, 'tokens', current_tokens, 'last_update', now, 'rate', rate, 'burst', burst)
         return 0
     end
     """
 
     def __init__(self):
+        super().__init__()
         self._redis = RedisStore()
         self._script_sha: str | None = None
+        # 并发租约 TTL（秒）：持有者异常退出后租约自动过期回收
+        self._conc_ttl = 300
 
     def _load_script(self) -> str | None:
         return self._redis.script_load(self._TOKEN_BUCKET_SCRIPT)
@@ -201,6 +259,11 @@ class RedisTokenBucketBackend(RateLimitBackend):
                     self._script_sha = self._load_script()
                 if self._script_sha:
                     result = self._redis.evalsha(self._script_sha, 1, key, rate, burst, tokens, now_ms)
+                    if result is None:
+                        # Redis 重启/脚本缓存失效等异常被 RedisStore 吞掉后返回 None。
+                        # 不能当成“超限”，否则会全站 fail-closed；下次请求重新加载脚本。
+                        self._script_sha = None
+                        return True
                     return bool(result)
                 return True
             except Exception as e:
@@ -213,7 +276,56 @@ class RedisTokenBucketBackend(RateLimitBackend):
         return True
 
     def get_status(self, key=None) -> dict:
-        return {}
+        if not key:
+            return {}
+        data = self._redis.hgetall(key)
+        if not data:
+            return {}
+        try:
+            tokens = float(data.get("tokens", 0))
+            last_update = float(data.get("last_update", 0) or 0)
+            rate = float(data.get("rate", 0) or 0)
+            burst = float(data.get("burst", 0) or 0)
+            if last_update and rate and burst:
+                tokens = min(burst, tokens + (time.time() * 1000 - last_update) * rate / 1000.0)
+            return {"tokens": round(tokens, 2), "burst": int(burst) if burst else None}
+        except TypeError, ValueError:
+            return {}
+
+    def reset(self, key: str) -> None:
+        with contextlib.suppress(Exception):
+            self._redis.delete(key)
+
+    def acquire_concurrency(self, key: str, limit: int, timeout: float | None = None) -> str | None:
+        """分布式并发限流（zset 租约）：成员=令牌，分值=过期时间，跨实例共享同一 key.
+
+        获取时先清理过期租约再计数；成功则加入带 TTL 的租约。Redis 不可用时降级为不限制。
+        """
+        limit = int(limit)
+        if limit <= 0:
+            return ""
+        if not self._redis.is_available():
+            return ""
+        name = f"concurrency:{key}"
+        member = uuid.uuid4().hex
+        deadline = None if timeout is None else time.time() + timeout
+        while True:
+            now = time.time()
+            self._redis.zremrangebyscore(name, 0, now)
+            count = self._redis.zcard(name)
+            if count < limit and self._redis.zadd(name, {member: now + self._conc_ttl}) > 0:
+                self._redis.expire(name, self._conc_ttl + 60)
+                return member
+            if timeout == 0:
+                return None
+            if deadline is not None and time.time() >= deadline:
+                return None
+            time.sleep(0.05)
+
+    def release_concurrency(self, key: str, token: str) -> None:
+        if not token:
+            return
+        self._redis.zrem(f"concurrency:{key}", token)
 
 
 class RateLimitEngine:
@@ -221,6 +333,8 @@ class RateLimitEngine:
 
     def __init__(self, backend: RateLimitBackend | None = None, algorithm: str = "token_bucket"):
         self._algorithm = algorithm
+        self._runtime_stats: dict[str, dict] = {}
+        self._runtime_stats_lock = threading.Lock()
         self._sliding_window_backend: MemorySlidingWindowBackend | None = None
         if backend is None:
             redis = RedisTokenBucketBackend()
@@ -242,16 +356,29 @@ class RateLimitEngine:
         timeout: float | None = None,
         algorithm: str | None = None,
     ) -> bool:
-        """获取执行许可.
+        """获取执行许可并记录本次等待耗时."""
+        with self._runtime_stats_lock:
+            stat = self._runtime_stats.setdefault(key, {"waiting": 0, "last_wait_ms": 0.0})
+            stat["waiting"] += 1
+        started = time.perf_counter()
+        try:
+            return self._acquire_impl(key, rate, burst, tokens, timeout, algorithm)
+        finally:
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            with self._runtime_stats_lock:
+                stat["waiting"] = max(0, int(stat["waiting"]) - 1)
+                if elapsed_ms > 5:
+                    stat["last_wait_ms"] = round(elapsed_ms, 1)
 
-        :param key: 限流标识
-        :param rate: 速率字符串，如 '10/m', '2.5/s', '100/h'
-        :param burst: 突发容量，默认等于 rate 数值
-        :param tokens: 本次消耗令牌数
-        :param timeout: 最大等待秒数，None=不等待，0=立即返回
-        :param algorithm: 覆盖默认算法
-        :return: True=获得许可
-        """
+    def _acquire_impl(
+        self,
+        key: str,
+        rate: str,
+        burst: int | None,
+        tokens: int,
+        timeout: float | None,
+        algorithm: str | None,
+    ) -> bool:
         count, window = _parse_rate(rate)
         rate_per_sec = count / window
         if burst is None:
@@ -266,22 +393,62 @@ class RateLimitEngine:
         # Lua 脚本内部已处理 ms→s 转换，rate 应为每秒令牌数
         backend_rate = rate_per_sec
         if timeout is not None and timeout > 0:
+            # 内存后端本身支持精确 sleep，直接交给后端等待，去掉引擎层 50ms 轮询。
+            if isinstance(self._backend, MemoryTokenBucketBackend):
+                return self._backend.acquire(key, backend_rate, burst, tokens, timeout)
             deadline = time.time() + timeout
             while True:
                 if self._backend.acquire(key, backend_rate, burst, tokens, 0):
                     return True
-                if time.time() >= deadline:
+                remaining = deadline - time.time()
+                if remaining <= 0:
                     return False
-                time.sleep(0.05)
+                # Redis 后端无法阻塞等待，按当前令牌数估算下一次可用时间，
+                # 避免固定 50ms 高频轮询；上限 250ms 以便限流配置变化后及时恢复。
+                wait = 0.05
+                status = self._backend.get_status(key) or {}
+                current = float(status.get("tokens") or 0)
+                if backend_rate > 0:
+                    wait = max(0.01, (tokens - current) / backend_rate)
+                time.sleep(min(0.25, remaining, wait))
         return self._backend.acquire(key, backend_rate, burst, tokens, timeout)
 
     def try_acquire(self, key: str, rate: str = "10/m", tokens: int = 1) -> bool:
         """不等待，立即返回."""
         return self.acquire(key, rate, tokens=tokens, timeout=0)
 
+    def acquire_concurrency(self, key: str, limit: int, timeout: float | None = None) -> str | None:
+        """并发限流：限制 key 的同时在途数；``limit <= 0`` 表示不限制。
+
+        委托给当前后端：Redis 后端为跨实例分布式（zset 租约），内存后端为进程内信号量。
+        返回释放所需令牌（不限制返回空串，超时/失败返回 None），需与 ``release_concurrency`` 配对。
+        """
+        return self._backend.acquire_concurrency(key, limit, timeout)
+
+    def release_concurrency(self, key: str, token: str) -> None:
+        """归还并发名额（与 ``acquire_concurrency`` 配对，传入其返回的令牌）。"""
+        self._backend.release_concurrency(key, token)
+
     def get_status(self, key: str | None = None) -> dict:
-        """获取限流状态."""
-        return self._backend.get_status(key)
+        """获取限流状态（后端令牌数 + 当前进程等待状态）."""
+        status = dict(self._backend.get_status(key) or {})
+        if key:
+            with self._runtime_stats_lock:
+                runtime = dict(self._runtime_stats.get(key) or {})
+            status.update(runtime)
+        return status
+
+    def reset(self, key: str, rate: str | None = None, burst: int | None = None) -> None:
+        """站点限流配置变更时清空旧令牌桶，按新容量重新计数."""
+        reset = getattr(self._backend, "reset", None)
+        if callable(reset):
+            reset(key)
+        with self._runtime_stats_lock:
+            self._runtime_stats.pop(key, None)
+        if rate and burst:
+            # tokens=0 只初始化桶，不消耗可用令牌。
+            count, window = _parse_rate(rate)
+            self._backend.acquire(key, count / window, burst, 0, 0)
 
 
 # 兼容旧 API 的快捷类

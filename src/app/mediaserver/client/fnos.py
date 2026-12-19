@@ -2,7 +2,7 @@ from functools import lru_cache
 
 import log
 from app.core.exceptions import InfrastructureError, MediaServerError, NetworkError
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.mediaserver.client._base import _IMediaClient
 from app.mediaserver.client.fnos_api import FnOSClient
 from app.mediaserver.schema import ConfigField, MediaServerConfigSchema
@@ -315,6 +315,12 @@ class FnOS(_IMediaClient):
         """
         return
 
+    def refresh_library(self, item_id):
+        """按媒体库 GUID 刷新。"""
+        if not self._fnos:
+            return False
+        return self._fnos.refresh_library(item_id)
+
     def refresh_root_library(self):
         """
         通知Plex刷新整个媒体库
@@ -329,12 +335,14 @@ class FnOS(_IMediaClient):
         return status
 
     def refresh_library_by_items(self, items):
-        """
-        按路径刷新媒体库，暂不支持，使用全量刷新
-        """
+        """优先按媒体库 GUID 刷新，未指定时全量刷新。"""
         if not self._fnos:
             return False
-        self.refresh_root_library()
+        for library_id in {str(item["library_id"]) for item in items if item.get("library_id")}:
+            self.refresh_library(library_id)
+        if any(not item.get("library_id") for item in items):
+            self.refresh_root_library()
+        return True
 
     def get_libraries(self):
         """
@@ -353,10 +361,10 @@ class FnOS(_IMediaClient):
         for library in self._libraries:
             match library.get("category"):
                 case "Movie":
-                    library_type = MediaType.MOVIE.value
+                    library_type = ProviderMediaType.MOVIE.value
                     image_list = self.get_libraries_image(library.get("guid"), library.get("category"))
                 case "TV":
-                    library_type = MediaType.TV.value
+                    library_type = ProviderMediaType.SERIES.value
                     image_list = self.get_libraries_image(library.get("guid"), library.get("category"))
                 case _:
                     continue
@@ -439,9 +447,9 @@ class FnOS(_IMediaClient):
                     continue
                 item_type = item.get("type")
                 if item_type == "Movie":
-                    normalized_type = MediaType.MOVIE.value
+                    normalized_type = ProviderMediaType.MOVIE.value
                 elif item_type == "TV":
-                    normalized_type = MediaType.TV.value
+                    normalized_type = ProviderMediaType.SERIES.value
                 else:
                     normalized_type = item_type
                 path = None
@@ -451,7 +459,7 @@ class FnOS(_IMediaClient):
                     "type": normalized_type,
                     "title": item.get("title"),
                     "originalTitle": item.get("title"),
-                    "year": item.get("air_date", "")[:4],
+                    "year": (item.get("air_date") or "")[:4],
                     "tmdbid": "",
                     "imdbid": item.get("imdb_id"),
                     "tvdbid": "",
@@ -499,8 +507,8 @@ class FnOS(_IMediaClient):
         items = self._fnos.get_resume_list()
         ret_resume = []
         for item in items:
-            item_type = MediaType.MOVIE.value if item.get("type") == "Movie" else MediaType.TV.value
-            if item_type == MediaType.MOVIE.value:
+            item_type = ProviderMediaType.MOVIE.value if item.get("type") == "Movie" else ProviderMediaType.SERIES.value
+            if item_type == ProviderMediaType.MOVIE.value:
                 name = item.get("title")
             else:
                 if item.get("season_number") == 1:
@@ -543,8 +551,8 @@ class FnOS(_IMediaClient):
         for item in items:
             if item.get("path"):
                 continue
-            item_type = MediaType.MOVIE.value if item.get("type") == "Movie" else MediaType.TV.value
-            if item_type == MediaType.MOVIE.value:
+            item_type = ProviderMediaType.MOVIE.value if item.get("type") == "Movie" else ProviderMediaType.SERIES.value
+            if item_type == ProviderMediaType.MOVIE.value:
                 name = item.get("title")
             else:
                 if item.get("season_number") == 1:

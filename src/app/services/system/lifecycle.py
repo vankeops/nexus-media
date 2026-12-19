@@ -57,6 +57,13 @@ class SchedulerService:
     负责启动各种后台服务（下载转移、目录同步、RSS下载、订阅搜索）
     """
 
+    SUPPORTED_COMMANDS: tuple[tuple[str, str], ...] = (
+        ("subscription_monitor", "订阅监控"),
+        ("pttransfer", "下载文件转移"),
+        ("auto_remove", "自动删种"),
+        ("sync", "目录同步"),
+    )
+
     def __init__(
         self,
         downloader: DownloaderCore | None = None,
@@ -79,6 +86,7 @@ class SchedulerService:
                 "pttransfer": self._downloader.transfer if self._downloader else lambda: None,
                 "sync": self._sync.transfer_sync if self._sync else lambda: None,
                 "subscription_monitor": self._subscription_monitor.run if self._subscription_monitor else lambda: None,
+                "auto_remove": self._torrent_remover.auto_remove_torrents if self._torrent_remover else lambda: None,
                 # 消息命令兼容映射
                 "/ptt": self._downloader.transfer if self._downloader else lambda: None,
                 "/ptr": self._torrent_remover.auto_remove_torrents if self._torrent_remover else lambda: None,
@@ -86,6 +94,10 @@ class SchedulerService:
                 "/sub": self._subscription_monitor.run if self._subscription_monitor else lambda: None,
             }
         return self._commands
+
+    def supported_commands(self) -> list[dict[str, str]]:
+        """返回调度器真实支持的命令，供服务面板展示."""
+        return [{"id": command_id, "name": name} for command_id, name in self.SUPPORTED_COMMANDS]
 
     def start_service(self, item: str) -> str:
         """启动指定服务，失败时抛出异常"""
@@ -125,6 +137,8 @@ class SystemLifecycleService:
         conversation_store=None,
         plugin_market_service=None,
         message=None,
+        scrape_queue_service=None,
+        transfer_queue_service=None,
     ):
         self._scheduler = scheduler_core
         self._message = message
@@ -146,10 +160,39 @@ class SystemLifecycleService:
         self._knowledge_ingestor = knowledge_ingestor
         self._conversation_store = conversation_store
         self._plugin_market_service = plugin_market_service
+        self._scrape_queue_service = scrape_queue_service
+        self._transfer_queue_service = transfer_queue_service
+        self._scheduler_commands: SchedulerService | None = None
 
     @property
     def subscription_monitor(self) -> SubscriptionMonitor | None:
         return self._subscription_monitor
+
+    @property
+    def scheduler_commands(self) -> SchedulerService:
+        """按需构造命令执行器，复用生命周期中已装配的服务实例."""
+        if self._scheduler_commands is None:
+            self._scheduler_commands = SchedulerService(
+                downloader=self._downloader,
+                sync=self._sync,
+                thread_executor=self._thread_executor,
+                torrent_remover=self._torrent_remover,
+                subscription_monitor=self._subscription_monitor,
+            )
+        return self._scheduler_commands
+
+    def supported_scheduler_commands(self) -> list[dict[str, str]]:
+        return self.scheduler_commands.supported_commands()
+
+    def run_scheduler_command(self, item: str) -> str:
+        return self.scheduler_commands.start_service(item)
+
+    def start_scheduler(self) -> bool:
+        """提前启动调度器，供插件加载阶段注册定时任务。
+
+        系统默认任务仍由 start_service() 在插件加载完成后统一加载。
+        """
+        return self._scheduler.start_service(load_defaults=False)
 
     def start_service(self) -> None:
         """启动所有后台服务（调度器优先启动，确保后续模块注册任务时调度器已就绪）"""
@@ -182,6 +225,10 @@ class SystemLifecycleService:
         # 2. 并行启动各业务服务（此时调度器已运行，init_config 里的 stop/start_job 可正常执行）
         startup_tasks = [
             ("file_index", self._file_index.start) if self._file_index else None,
+            ("scrape_queue", self._scrape_queue_service.start) if self._scrape_queue_service else None,
+            ("transfer_queue", self._transfer_queue_service.start) if self._transfer_queue_service else None,
+            ("download_queue", self._downloader.start_download_queue) if self._downloader else None,
+            ("sync_queue", self._sync.start_queue) if self._sync else None,
             ("sync", self._sync.init),
             ("brush", self._brush.start_service) if self._brush else None,
             ("rss_checker", self._rss_checker._refresh) if self._rss_checker else None,
@@ -220,11 +267,14 @@ class SystemLifecycleService:
         self._scheduler.stop_service()
         stop_tasks = [
             ("download_monitor", self._download_monitor.stop) if self._download_monitor else None,
+            ("sync_queue", self._sync.stop_queue) if self._sync else None,
             ("sync", self._sync.stop) if self._sync else None,
             ("brush", self._brush.stop_service) if self._brush else None,
             ("rss_checker", self._rss_checker.stop_service) if self._rss_checker else None,
             ("torrent_remover", self._torrent_remover.stop_service) if self._torrent_remover else None,
             ("downloader", self._downloader.stop_service) if self._downloader else None,
+            ("scrape_queue", self._scrape_queue_service.stop) if self._scrape_queue_service else None,
+            ("transfer_queue", self._transfer_queue_service.stop) if self._transfer_queue_service else None,
             ("file_index", self._file_index.stop) if self._file_index else None,
         ]
         futures = []

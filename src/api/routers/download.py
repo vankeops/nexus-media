@@ -31,10 +31,15 @@ from app.downloader.client_factory import DownloadClientFactory
 from app.downloader.registry import get_all_clients
 from app.downloader.status import TORRENT_STATUS_LABELS
 from app.events.constants import DOWNLOAD_FAILED
+from app.indexer.contract.site_catalog import external_indexer_sites
 from app.infrastructure.thread import ThreadExecutor
 from app.schemas.auth import UserContext
 from app.schemas.common import CommonResponse
-from app.services.download_event_queue import download_event_queue
+from app.services.download_event_queue import (
+    publish_download_event,
+    subscribe_download_events,
+    unsubscribe_download_events,
+)
 from app.services.download_service import DownloadService
 from app.services.downloader_core import DownloaderCore as Downloader
 from app.services.filetransfer_service import FileTransferService as FileTransfer
@@ -92,6 +97,7 @@ class DownloadLinkRequest(BaseModel):
     page_url: str | None = None
     size: str | None = None
     seeders: str | None = None
+    peers: str | None = None
     uploadvolumefactor: str | None = None
     downloadvolumefactor: str | None = None
     dl_dir: str | None = None
@@ -158,6 +164,7 @@ class PtInfoRequest(BaseModel):
 
 class PtIdRequest(BaseModel):
     id: str | None = None
+    delete_files: bool = False
 
 
 class BatchIdsRequest(BaseModel):
@@ -301,9 +308,7 @@ def download(
             )
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
-            download_event_queue.put(
-                {"event": DOWNLOAD_FAILED, "data": {"title": f"下载ID:{req.id}", "reason": str(e)}}
-            )
+            publish_download_event({"event": DOWNLOAD_FAILED, "data": {"title": f"下载ID:{req.id}", "reason": str(e)}})
 
     ThreadExecutor(name="download").submit(_do_download)
     return success(message="下载任务已提交")
@@ -325,6 +330,7 @@ def download_link(
                 page_url=req.page_url or "",
                 size=req.size or "",
                 seeders=req.seeders or "",
+                peers=req.peers or "",
                 uploadvolumefactor=req.uploadvolumefactor or "",
                 downloadvolumefactor=req.downloadvolumefactor or "",
                 dl_dir=req.dl_dir or "",
@@ -334,7 +340,7 @@ def download_link(
             )
         except Exception as e:
             ExceptionUtils.exception_traceback(e)
-            download_event_queue.put({"event": DOWNLOAD_FAILED, "data": {"title": req.title or "", "reason": str(e)}})
+            publish_download_event({"event": DOWNLOAD_FAILED, "data": {"title": req.title or "", "reason": str(e)}})
 
     ThreadExecutor(name="download").submit(_do_download)
     return success(message="下载任务已提交")
@@ -382,7 +388,7 @@ def download_torrent(
             )
             if not result.success:
                 log.warn(f"[Download]下载失败: {result.message}")
-                download_event_queue.put(
+                publish_download_event(
                     {"event": DOWNLOAD_FAILED, "data": {"title": req.title, "reason": result.message}}
                 )
             else:
@@ -523,7 +529,12 @@ def get_indexers(
     svc: IndexerService = Depends(get_indexer_service),
 ):
     indexers = svc.get_all_user_indexers()
-    return success(data=[{"id": i.id, "name": i.name} for i in indexers])
+    data = [{"id": i.id, "name": i.name} for i in indexers]
+    data.extend(
+        {"id": site["id"], "name": site["name"], "display_name": site["display_name"]}
+        for site in external_indexer_sites()
+    )
+    return success(data=data)
 
 
 @router.post("/torrent-remove-tasks/candidates", response_model=CommonResponse, summary="获取可删除种子列表")
@@ -571,12 +582,12 @@ def pt_info(
 @router.post("/tasks/remove", response_model=CommonResponse, summary="删除下载任务")
 def pt_remove(
     req: PtIdRequest,
-    user: str = Depends(require_any_permission("download:view", "download:manage")),
+    user: str = Depends(require_permission("download:manage")),
     svc: Downloader = Depends(get_downloader_service),
 ):
     tid = req.id
     if tid:
-        svc.delete_torrents(ids=tid, delete_file=True)
+        svc.delete_torrents(ids=tid, delete_file=req.delete_files)
     return success(data=tid)
 
 
@@ -629,7 +640,7 @@ def pt_batch_stop(
 @router.post("/tasks/batch/remove", response_model=CommonResponse, summary="批量删除下载任务")
 def pt_batch_remove(
     req: BatchIdsRequest,
-    _user: str = Depends(require_any_permission("download:view", "download:manage")),
+    _user: str = Depends(require_permission("download:manage")),
     svc: Downloader = Depends(get_downloader_service),
 ):
     if req.ids:
@@ -806,17 +817,23 @@ def truncate_blacklist(
 
 def _event_stream_generator(q):
     log.info(f"[SSE]客户端已连接下载事件流 (queue_id={hex(id(q))})")
-    while True:
-        try:
-            item = q.get(timeout=1)
-            log.debug(f"[SSE]推送事件: {item.get('event')}")
-            yield f"event: {item['event']}\ndata: {JsonUtils.dumps(item['data'])}\n\n"
-        except queue.Empty:
-            yield ": keepalive\n\n"
+    try:
+        while True:
+            try:
+                item = q.get(timeout=1)
+                log.debug(f"[SSE]推送事件: {item.get('event')}")
+                yield f"event: {item['event']}\ndata: {JsonUtils.dumps(item['data'])}\n\n"
+            except queue.Empty:
+                yield ": keepalive\n\n"
+    finally:
+        unsubscribe_download_events(q)
 
 
 @router.get("/events", summary="下载事件实时推送 (SSE)")
 def download_events(
     user: UserContext = Depends(require_any_permission("download:view", "download:manage")),
 ):
-    return StreamingResponse(_event_stream_generator(download_event_queue), media_type="text/event-stream")
+    return StreamingResponse(
+        _event_stream_generator(subscribe_download_events()),
+        media_type="text/event-stream",
+    )

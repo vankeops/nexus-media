@@ -4,11 +4,10 @@ import hmac
 import re
 import time
 from typing import Any
-from urllib.parse import urlparse
 
-from app.infrastructure.cache_system.cookiecloud_adapter import CookiecloudAdapter
 from app.infrastructure.http.client import HttpClient
 from app.infrastructure.http.config import HttpClientConfig
+from app.sites.config.credential_provider import resolve_spa_credentials
 from app.utils.config_tools import get_ua
 from app.utils.json_utils import JsonUtils
 
@@ -28,6 +27,7 @@ class MTeam(SiteSigninHandler):
     site_id = "mteam"
     _API_PATH = "/api/member/updateLastBrowse"
     _FALLBACK_SECRET = "HLkPcWmycL57mfJt"
+    _DEFAULT_WEBVERSION = "2000"
 
     def __init__(self, plugin_ctx, rate_limiter=None):
         super().__init__(plugin_ctx, rate_limiter)
@@ -36,22 +36,24 @@ class MTeam(SiteSigninHandler):
         site = ctx.site
         site_def = self._plugin_ctx.site_engine.get_by_id(ctx.site_id)
         home_url = self._resolve_home_url(site_def)
-        local_storage_domain = self._resolve_local_storage_domain(home_url)
-
         self._plugin_ctx.emit("site.local_storage_sync", {})
         time.sleep(10)
 
-        local_storage = CookiecloudAdapter().get_local_storage(local_storage_domain)
+        spa = resolve_spa_credentials(site_def, ctx.raw)
+        local_storage = spa.local_storage or {}
         if not local_storage:
             return SigninResult.fail(site, "LocalStorage 获取失败")
 
-        jwt = local_storage.get("auth")
+        jwt = spa.bearer_token or local_storage.get("auth")
         did = local_storage.get("did")
-        visitor_id = local_storage.get("visitorId")
-        # localStorage 无 webversion 时使用当前站点前端版本
-        webversion = local_storage.get("webversion") or "1170"
+        visitor_id = spa.visitor_id or local_storage.get("visitorId")
         if not jwt:
             return SigninResult.fail(site, "localStorage auth 为空")
+        # 设备指纹必须与浏览器一致：缺任一项会显著提高风控命中率（切勿空发）
+        if not did or not visitor_id:
+            return SigninResult.fail(site, "localStorage 缺少 did/visitorId，请在真实浏览器登录后同步 CookieCloud")
+        # webversion 优先用浏览器同步值，缺失时回退当前站点前端版本（避免写死旧版本导致指纹不一致）
+        webversion = local_storage.get("webversion") or self._DEFAULT_WEBVERSION
 
         home_url = self._resolve_home_url(site_def)
         secret = self._fetch_secret(home_url, site) or self._FALLBACK_SECRET
@@ -65,15 +67,15 @@ class MTeam(SiteSigninHandler):
             "accept": "application/json, text/plain, */*",
             "authorization": jwt,
             "cache-control": "no-cache",
-            "did": did or "",
+            "did": did,
             "dnt": "1",
             "origin": home_url,
             "pragma": "no-cache",
             "priority": "u=1, i",
-            "referer": f"{home_url}/login",
+            "referer": f"{home_url}/index",
             "ts": str(timestamp_s),
             "user-agent": ctx.ua or get_ua(),
-            "visitorid": visitor_id or "",
+            "visitorid": visitor_id,
             "webversion": webversion,
         }
         # 浏览器指纹类请求头（sec-ch-ua / accept-language / sec-fetch-* 等）取站点维护中维护的 headers
@@ -120,15 +122,6 @@ class MTeam(SiteSigninHandler):
             return SigninResult.fail(site, SigninResult.SITE_UNREACHABLE)
 
         return self._check_response(res, site)
-
-    def _resolve_local_storage_domain(self, home_url: str) -> str:
-
-        parsed = urlparse(home_url)
-        host = parsed.hostname or "m-team.cc"
-        parts = host.split(".")
-        if len(parts) >= 2:
-            return ".".join(parts[-2:])
-        return host
 
     def _resolve_home_url(self, site_def: Any) -> str:
         domain = site_def.domain if site_def else "kp.m-team.cc"
@@ -182,15 +175,25 @@ class MTeam(SiteSigninHandler):
         except Exception:
             return SigninResult.fail(site, "解析 JSON 响应失败")
 
-        if data.get("code") in (0, "0") or data.get("success") is True:
-            return SigninResult.success(site)
-
+        code = data.get("code")
         message = str(data.get("message", ""))
         message_lower = message.lower()
-        if data.get("code") in (401, "401") or "full authentication" in message_lower:
+
+        if data.get("success") is True or str(code) in ("0",):
+            return SigninResult.success(site)
+        # 2026-10 起 updateLastBrowse 成功返回 {"code":"1","message":"FAIL","data":null}
+        if str(code) == "1" and message.upper() == "FAIL":
+            return SigninResult.success(site)
+
+        if str(code) == "401" or "full authentication" in message_lower:
             # 登录态(JWT)过期：切勿自动重新登录（密码/浏览器登录会触发站点风控）。
             # 提示用户在真实浏览器登录后同步 CookieCloud localStorage 即可静默续期
             return SigninResult.fail(site, "M-Team 登录态已过期，请在真实浏览器重新登录并同步 CookieCloud")
+        # 风控：同一会话在其它环境/IP 被使用会触发“疑似登录凭证泄露”并吊销，需重新登录
+        if any(k in message for k in ("泄露", "吊销", "異常", "异常登录")) or "revok" in message_lower:
+            return SigninResult.fail(
+                site, "M-Team 判定登录凭证异常并吊销会话，请在真实浏览器重新登录（勿与自动化并发）后同步 CookieCloud"
+            )
         if "重复" in message or "already" in message_lower or "frequently" in message_lower:
             return SigninResult.already(site)
 

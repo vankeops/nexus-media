@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from app.sites.site_resolver import SiteResolver
+from app.sites.connectivity.site_resolver import SiteResolver
 
 
 @pytest.fixture
@@ -38,7 +38,7 @@ class TestSiteResolver:
         resolver._cache.get_sites.return_value = {"public": True, "rssurl": "https://example.com/rss"}
         resp = MagicMock()
         resp.status_code = 200
-        with patch("app.sites.site_resolver.HttpClient") as mock_client:
+        with patch("app.sites.connectivity.site_resolver.HttpClient") as mock_client:
             mock_client.return_value.get.return_value = resp
             ok, msg, seconds = resolver.test_connection(1)
         assert ok is True
@@ -48,11 +48,34 @@ class TestSiteResolver:
         resolver._cache.get_sites.return_value = {"public": True, "rssurl": "https://example.com/rss"}
         resp = MagicMock()
         resp.status_code = 500
-        with patch("app.sites.site_resolver.HttpClient") as mock_client:
+        with patch("app.sites.connectivity.site_resolver.HttpClient") as mock_client:
             mock_client.return_value.get.return_value = resp
             ok, msg, seconds = resolver.test_connection(1)
         assert ok is False
         assert "500" in msg
+
+    def test_test_connection_public_site_browser_fallback(self, resolver):
+        resolver._cache.get_sites.return_value = {
+            "public": True,
+            "chrome": True,
+            "rssurl": "https://example.com/rss",
+        }
+        blocked = MagicMock()
+        blocked.status_code = 403
+        blocked.text = "<html>just a moment</html>"
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.text = "<html>ok</html>"
+        with (
+            patch("app.sites.connectivity.site_resolver.build_browser_mode") as mock_browser,
+            patch("app.sites.connectivity.site_resolver.HttpClient") as mock_client,
+        ):
+            mock_browser.return_value = MagicMock()
+            mock_client.return_value.get.side_effect = [blocked, ok_resp]
+            ok, msg, seconds = resolver.test_connection(1)
+        assert ok is True
+        assert msg == "连接成功"
+        assert mock_client.return_value.get.call_count == 2
 
     def test_test_connection_no_auth(self, resolver):
         resolver._cache.get_sites.return_value = {"rssurl": "https://example.com/rss"}
@@ -87,7 +110,7 @@ class TestSiteResolver:
           <a href="/logout">logout</a>
         </html>
         """
-        with patch("app.sites.site_resolver.HttpClient") as mock_client:
+        with patch("app.sites.connectivity.site_resolver.HttpClient") as mock_client:
             mock_client.return_value.get.return_value = resp
             ok, msg, seconds = resolver.test_connection(1)
         assert ok is True
@@ -102,7 +125,7 @@ class TestSiteResolver:
         resp = MagicMock()
         resp.status_code = 200
         resp.text = "<html>login</html>"
-        with patch("app.sites.site_resolver.HttpClient") as mock_client:
+        with patch("app.sites.connectivity.site_resolver.HttpClient") as mock_client:
             mock_client.return_value.get.return_value = resp
             ok, msg, seconds = resolver.test_connection(1)
         assert ok is False
@@ -116,7 +139,7 @@ class TestSiteResolver:
         resolver._site_engine.get_by_url.return_value = None
         resp = MagicMock()
         resp.status_code = 403
-        with patch("app.sites.site_resolver.HttpClient") as mock_client:
+        with patch("app.sites.connectivity.site_resolver.HttpClient") as mock_client:
             mock_client.return_value.get.return_value = resp
             ok, msg, seconds = resolver.test_connection(1)
         assert ok is False

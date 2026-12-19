@@ -117,10 +117,15 @@ def get_current_user(
     """
     auth_header: str | None = credentials.credentials if credentials else None
 
-    # 1) JWT 认证（新标准）
-    user_ctx = _extract_user_from_jwt(auth_header)
-    if user_ctx:
-        return _overlay_fresh_snapshot(user_ctx, app_context.rbac_service)
+    # 1) JWT 认证（新标准）；带 sid 的 Token 同时校验服务端会话未吊销
+    jwt_reason = "missing"
+    auth_service = AuthService(rbac_service=app_context.rbac_service)
+    if auth_header:
+        user_ctx = _extract_user_from_jwt(auth_header, auth_service)
+        if user_ctx:
+            return _overlay_fresh_snapshot(user_ctx, app_context.rbac_service)
+        token = auth_header.split()[-1] if " " in auth_header else auth_header
+        _, jwt_reason = auth_service.verify_token_with_session(token)
 
     # 2) 旧 Token 认证（APIv1 兼容）：映射为系统上下文（旧 API 本就是管理员粒度）
     username = _extract_user_from_token(auth_header)
@@ -138,6 +143,20 @@ def get_current_user(
     if user_ctx:
         return user_ctx
 
+    if jwt_reason == "expired":
+        raise AuthError(
+            "登录已过期，请刷新 Token 或重新登录",
+            errcode=ErrorCode.TOKEN_EXPIRED,
+            http_status=status.HTTP_401_UNAUTHORIZED,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if jwt_reason == "invalid":
+        raise AuthError(
+            "Token 无效，请重新登录",
+            errcode=ErrorCode.TOKEN_INVALID,
+            http_status=status.HTTP_401_UNAUTHORIZED,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     raise AuthError(
         "安全认证未通过，请检查登录状态、Token 或 ApiKey",
         errcode=ErrorCode.UNAUTHORIZED,
@@ -250,6 +269,21 @@ def get_media_info_service(app_context: AppContext = Depends(get_app_context)):
 def get_media_service(app_context: AppContext = Depends(get_app_context)):
     """获取媒体服务实例"""
     return app_context.media_service
+
+
+def get_metadata_admin_service(app_context: AppContext = Depends(get_app_context)):
+    """获取元数据管理服务实例（仅身份写操作）"""
+    return app_context.metadata_admin_service
+
+
+def get_metadata_gateway(app_context: AppContext = Depends(get_app_context)):
+    """获取元数据网关实例（ADR-028 统一读取入口）"""
+    return app_context.metadata_gateway
+
+
+def get_discovery_service(app_context: AppContext = Depends(get_app_context)):
+    """获取探索页发现服务实例"""
+    return app_context.discovery_service
 
 
 def get_subscribe_service(app_context: AppContext = Depends(get_app_context)) -> SubscribeService:
@@ -382,9 +416,9 @@ def get_searcher_service(app_context: AppContext = Depends(get_app_context)):
     return app_context.searcher
 
 
-def get_tmdb_blacklist_service(app_context: AppContext = Depends(get_app_context)):
-    """获取 TMDB 黑名单服务实例"""
-    return app_context.tmdb_blacklist_service
+def get_metadata_blacklist_service(app_context: AppContext = Depends(get_app_context)):
+    """获取识别黑名单服务实例"""
+    return app_context.metadata_blacklist_service
 
 
 def get_thread_executor(app_context: AppContext = Depends(get_app_context)):
@@ -462,6 +496,11 @@ def get_transfer_history_service(app_context: AppContext = Depends(get_app_conte
     return app_context.transfer_history_service
 
 
+def get_library_rename_service(app_context: AppContext = Depends(get_app_context)):
+    """获取媒体库批量重命名服务实例"""
+    return app_context.library_rename_service
+
+
 def get_config_reloader(app_context: AppContext = Depends(get_app_context)):
     """获取配置重载器实例"""
     return ConfigReloader(context=app_context)
@@ -492,14 +531,14 @@ def _extract_user_from_token(auth_header: str | None) -> str | None:
     return username
 
 
-def _extract_user_from_jwt(auth_header: str | None) -> UserContext | None:
-    """
-    JWT 认证：从 Authorization header 提取并验证 JWT Token
-    """
+def _extract_user_from_jwt(auth_header: str | None, auth_service: AuthService | None = None) -> UserContext | None:
+    """JWT 认证：解码 Token，并在有会话时校验服务端吊销状态."""
     if not auth_header:
         return None
     # 支持 "Bearer xxx" 或直接 "xxx"
     token = auth_header.split()[-1] if " " in auth_header else auth_header
+    if auth_service is not None:
+        return auth_service.verify_token_with_session(token)[0]
     return AuthService.verify_token(token)
 
 

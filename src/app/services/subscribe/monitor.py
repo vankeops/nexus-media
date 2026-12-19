@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import datetime
+from typing import TYPE_CHECKING
 
 import pytz
 
 import log
 from app.core.exceptions import DownloadError, IndexerError, MediaError, NetworkError, RepositoryError, ServiceError
 from app.core.settings import settings
-from app.core.system_config import SystemConfig
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
+from app.infrastructure.system_config import SystemConfig
 from app.infrastructure.thread import ThreadExecutor
 from app.services.subscribe.coordinator import DownloadCoordinator
 from app.services.subscribe.search_engine import SubscribeSearchEngine
 from app.services.subscribe.strategies.indexer_search import IndexerSearchStrategy
 from app.services.subscribe.strategies.queue_search import QueueSearchStrategy
 from app.services.subscribe.strategies.rss_feed import RssFeedStrategy
-from app.services.subscribe_service import SubscribeService
 from app.utils import ExceptionUtils
+
+if TYPE_CHECKING:
+    from app.services.subscribe_service import SubscribeService
 
 
 class SubscriptionMonitor:
@@ -46,12 +49,14 @@ class SubscriptionMonitor:
         queue_strategy: QueueSearchStrategy,
         rss_strategy: RssFeedStrategy,
         indexer_strategy: IndexerSearchStrategy,
+        rss_thread_executor: ThreadExecutor | None = None,
         coordinator: DownloadCoordinator | None = None,
         system_config: SystemConfig | None = None,
     ):
         self._coordinator = coordinator
         self._subscribe = subscribe_service
         self._thread_executor = thread_executor
+        self._rss_thread_executor = rss_thread_executor or thread_executor
         self._queue_strategy = queue_strategy
         self._rss_strategy = rss_strategy
         self._indexer_strategy = indexer_strategy
@@ -60,6 +65,7 @@ class SubscriptionMonitor:
         # 任务级去重：防止多个周期同时提交同一策略
         self._running_tasks: dict[str, bool] = {}
         self._error_retry_count = 0
+        self._last_reconcile: datetime.datetime | None = None
         self._bind_coordinator()
         self._load_last_run_times()
 
@@ -113,10 +119,39 @@ class SubscriptionMonitor:
             self._thread_executor.submit(self._run_queue_search)
         if self._should_run_rss() and not self._running_tasks.get("rss"):
             self._running_tasks["rss"] = True
-            self._thread_executor.submit(self._run_rss_feed)
+            self._rss_thread_executor.submit(self._run_rss_feed)
         if self._should_run_search() and not self._running_tasks.get("search"):
             self._running_tasks["search"] = True
             self._thread_executor.submit(self._run_indexer_search)
+        # 待转移订阅清理：已入库则定稿，超时未入库则重开，避免永久滞留
+        if self._should_run_reconcile() and not self._running_tasks.get("reconcile"):
+            self._running_tasks["reconcile"] = True
+            self._last_reconcile = datetime.datetime.now(self._tz)
+            self._thread_executor.submit(self._run_reconcile)
+
+    def _reconcile_interval_seconds(self) -> int:
+        try:
+            return max(int(str(self._system_config.get("subscribe.reconcile_interval") or 900)), 60)
+        except (TypeError, ValueError):
+            return 900
+
+    def _should_run_reconcile(self) -> bool:
+        if self._last_reconcile is None:
+            return True
+        elapsed = (datetime.datetime.now(self._tz) - self._last_reconcile).total_seconds()
+        return elapsed >= self._reconcile_interval_seconds()
+
+    def _run_reconcile(self) -> None:
+        try:
+            try:
+                timeout = int(str(self._system_config.get("subscribe.pending_transfer_timeout_minutes") or 180))
+            except (TypeError, ValueError):
+                timeout = 180
+            self._subscribe.reconcile_pending_transfers(timeout_minutes=timeout)
+        except Exception as e:  # noqa: BLE001
+            log.warn(f"[SubscriptionMonitor] 待转移订阅清理失败: {e}")
+        finally:
+            self._running_tasks["reconcile"] = False
 
     def _run_queue_search(self) -> None:
         try:
@@ -124,6 +159,14 @@ class SubscriptionMonitor:
             # 记录尝试时间（而非成功时间），避免策略异常时每个调度周期紧循环重试
             self._last_queue_run = datetime.datetime.now(self._tz)
             self._save_last_run_times()
+            try:
+                timeout_minutes = int(str(self._system_config.get("subscribe.searching_timeout_minutes") or 90))
+            except (TypeError, ValueError):
+                timeout_minutes = 90
+            stale = self._subscribe.reset_stale_searching(timeout_minutes)
+            if stale:
+                log.warn(f"[SubscriptionMonitor] {stale} 个订阅停留在 SEARCHING，已重置为 ERROR")
+
             self._queue_strategy.run()
 
             self._error_retry_count += 1
@@ -246,7 +289,7 @@ class SubscriptionMonitor:
             indexer_strategy=self._indexer_strategy,
             queue_strategy=self._queue_strategy,
         )
-        if MediaType.from_string(mtype) == MediaType.MOVIE:
-            self._thread_executor.submit(engine.subscribe_search_movie, rssid)
+        if ProviderMediaType.from_value(mtype) == ProviderMediaType.MOVIE:
+            self._thread_executor.submit(engine.subscribe_search_movie, rssid, force=True)
         else:
             self._thread_executor.submit(engine.subscribe_search_tv, rssid)

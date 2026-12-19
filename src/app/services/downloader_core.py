@@ -19,6 +19,7 @@ from app.downloader.client_factory import DownloadClientFactory
 from app.services.download_core import DownloadCore
 from app.services.transfer_coordinator import TransferCoordinator
 from app.services.transfer_pipeline import TransferPipeline
+from app.utils import PathUtils
 
 if TYPE_CHECKING:
     from app.services.download_monitor import DownloadMonitor
@@ -51,6 +52,7 @@ class DownloaderCore:
         download_core: DownloadCore,
         download_history_repo=None,
         download_monitor: "DownloadMonitor | None" = None,
+        transfer_queue_service=None,
     ):
         self._client_factory = client_factory
         self._pipeline = transfer_pipeline
@@ -58,6 +60,7 @@ class DownloaderCore:
         self._download_core = download_core
         self._download_history_repo = download_history_repo
         self._download_monitor = download_monitor
+        self._transfer_queue_service = transfer_queue_service
 
     # ---------- 生命周期（由外部 SystemLifecycleService 控制） ----------
 
@@ -69,12 +72,17 @@ class DownloaderCore:
             log.error(f"[Downloader]刷新下载器缓存失败: {e}")
 
     def start_service(self):
-        """启动转移任务调度"""
+        """启动转移任务调度和下载队列"""
         self._transfer_coordinator.start_service(self.transfer)
+        self._download_core.start_download_queue()
 
     def stop_service(self):
-        """停止转移任务调度"""
+        """停止转移任务调度和下载队列"""
         self._transfer_coordinator.stop_service()
+        self._download_core.stop_download_queue()
+
+    def start_download_queue(self) -> None:
+        self._download_core.start_download_queue()
 
     # ---------- 属性代理 ----------
 
@@ -170,6 +178,9 @@ class DownloaderCore:
                     task_path = task.get("path") or ""
                     if not task_id or not task_path:
                         continue
+                    if PathUtils.is_incomplete_media_dir(task_path):
+                        log.info(f"[Downloader]任务 {task_id} 下载未完成，跳过转移：{task_path}")
+                        continue
 
                     def _post_process(
                         t: TransferTask,
@@ -181,8 +192,8 @@ class DownloaderCore:
                         tags=task.get("tags"),
                     ):
                         if not success:
+                            # 失败保持原标签，保留兜底扫描和重启后的重试机会。
                             log.warn(f"[Downloader]任务 {tid} 转移失败：{msg}")
-                            client.set_torrents_status(ids=tid, tags=tags)
                             return
                         if op == "move":
                             log.warn(f"[Downloader]移动模式下删除种子文件：{tid}")
@@ -190,6 +201,23 @@ class DownloaderCore:
                         else:
                             client.set_torrents_status(ids=tid, tags=tags)
 
+                    if self._transfer_queue_service is not None:
+                        queued = self._transfer_queue_service.submit(
+                            {
+                                "downloader_id": str(did),
+                                "task_id": str(task_id),
+                                "path": task_path,
+                                "name": name or "",
+                                "tags": task.get("tags"),
+                                "operation": operation,
+                                "provider_data": None,
+                                "media_type": None,
+                                "season": None,
+                                "fallback_episode": None,
+                            }
+                        )
+                        if queued:
+                            continue
                     pipeline_task = TransferTask(
                         source_type=SourceType.DOWNLOADER,
                         source_id=name or "",
@@ -331,8 +359,10 @@ class DownloaderCore:
 
     # ---------- 历史记录 ----------
 
-    def get_download_history(self, date=None, hid=None, num=30, page=1, user=None):
-        return self._download_core.get_download_history(date=date, hid=hid, num=num, page=page, user=user)
+    def get_download_history(self, date=None, hid=None, num=30, page=1, user=None, keyword=None):
+        return self._download_core.get_download_history(
+            date=date, hid=hid, num=num, page=page, user=user, keyword=keyword
+        )
 
     def get_download_history_by_title(self, title):
         return self._download_core.get_download_history_by_title(title=title)

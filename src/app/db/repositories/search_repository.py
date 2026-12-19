@@ -13,7 +13,10 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.db.models import SEARCHRESULTINFO
 from app.db.repositories.base_repository import BaseRepository
-from app.domain.mediatypes import MediaType
+from app.db.repositories.identity_resolver import IdentityResolver
+from app.domain.media_types import ProviderMediaType
+from app.domain.metadata_policy import ANCHOR_POLICY
+from app.domain.parsed_torrent import ParsedTorrent
 from app.utils.json_utils import JsonUtils
 
 
@@ -55,14 +58,15 @@ class SearchRepository(BaseRepository):
                 db.query(SEARCHRESULTINFO).delete(synchronize_session=False)
 
             mappings = []
+            resolver = IdentityResolver()
             for media_item in media_items:
-                if media_item.type == MediaType.ANIME:
-                    mtype = MediaType.ANIME.value
-                elif media_item.type == MediaType.MOVIE:
-                    mtype = MediaType.MOVIE.value
+                if media_item.type == ProviderMediaType.ANIME:
+                    mtype = ProviderMediaType.ANIME.value
+                elif media_item.type == ProviderMediaType.MOVIE:
+                    mtype = ProviderMediaType.MOVIE.value
                 else:
                     # TV/UNKNOWN/None 统一按 tv 存储，避免 UNKNOWN 被误标为动漫
-                    mtype = MediaType.TV.value
+                    mtype = ProviderMediaType.SERIES.value
 
                 # 截断超长 ENCLOSURE：去掉磁力链接中多余的 tracker，只保留核心 btih
                 enclosure = media_item.enclosure or ""
@@ -71,27 +75,47 @@ class SearchRepository(BaseRepository):
                 elif enclosure and len(enclosure) > 4000:
                     enclosure = enclosure[:4000]
 
+                resolved = resolver.resolve_media(media_item, allow_local=False)
+                anchor_provider = resolved.provider
+                anchor_external = resolved.external_id
+                identity_id = resolved.identity_id
+                seed = getattr(media_item, "parsed_seed", None)
+                if not isinstance(seed, ParsedTorrent):
+                    seed = ParsedTorrent.from_media(media_item)
+
                 mapping = {
                     "TORRENT_NAME": media_item.org_string or "",
                     "ENCLOSURE": enclosure,
                     "DESCRIPTION": media_item.description or "",
-                    "TYPE": mtype if ident_flag else "",
+                    # 类型/季集来自本地解析，不依赖 TMDB 识别开关；
+                    # ident_flag 只影响标题、年份等外部元数据是否回填。
+                    "TYPE": mtype,
                     "TITLE": (media_item.title if ident_flag else title) or "",
                     "YEAR": (media_item.year if ident_flag else "") or "",
-                    "SEASON": (media_item.get_season_string() if ident_flag else "") or "",
-                    "EPISODE": (media_item.get_episode_string() if ident_flag else "") or "",
-                    "ES_STRING": (media_item.get_season_episode_string() if ident_flag else "") or "",
+                    "SEASON": seed.season_text,
+                    "EPISODE": seed.episode_text,
+                    "ES_STRING": seed.season_episode_text,
+                    "SEASON_NUMBER": seed.begin_season,
+                    "EPISODE_NUMBER": seed.begin_episode,
+                    "EPISODE_END": seed.end_episode,
                     "VOTE": media_item.vote_average or "0",
                     "IMAGE": (media_item.get_backdrop_image(default=False, original=True) or ""),
                     "POSTER": (media_item.get_poster_image() or ""),
                     "TMDBID": media_item.tmdb_id or "",
+                    "IDENTITY_ID": identity_id,
+                    "ANCHOR_PROVIDER": anchor_provider,
+                    "ANCHOR_EXTERNAL_ID": anchor_external,
+                    "CONTENT_PROFILE": getattr(media_item, "content_profile", None) or "default",
+                    "METADATA_POLICY": getattr(media_item, "metadata_policy", None)
+                    or ANCHOR_POLICY.get(str(getattr(media_item, "anchor_provider", "") or ""), ""),
+                    "NAMING_PROFILE": getattr(media_item, "naming_profile", None) or "",
                     "OVERVIEW": media_item.overview or "",
                     "RES_TYPE": JsonUtils.dumps(
                         {
-                            "respix": media_item.resource_pix,
-                            "restype": media_item.resource_type,
-                            "reseffect": media_item.resource_effect,
-                            "video_encode": media_item.video_encode,
+                            "respix": seed.resource_pix,
+                            "restype": seed.resource_type,
+                            "reseffect": seed.resource_effect,
+                            "video_encode": seed.video_encode,
                         }
                     ),
                     "RES_ORDER": media_item.res_order or "0",
@@ -105,7 +129,7 @@ class SearchRepository(BaseRepository):
                     "SITE": media_item.site or "",
                     "SITE_ORDER": media_item.site_order or "0",
                     "PAGEURL": media_item.page_url or (enclosure[:200] if enclosure else ""),
-                    "OTHERINFO": media_item.resource_team or "",
+                    "OTHERINFO": seed.resource_team or "",
                     "UPLOAD_VOLUME_FACTOR": (
                         media_item.upload_volume_factor if media_item.upload_volume_factor is not None else 1.0
                     ),
@@ -118,14 +142,14 @@ class SearchRepository(BaseRepository):
                 }
                 if session_id:
                     mapping["SEARCH_SESSION_ID"] = session_id
-                if user_id:
+                if user_id is not None:
                     mapping["USER_ID"] = str(user_id)
                 mapping["CREATED_AT"] = datetime.now(timezone.utc).replace(tzinfo=None)
                 mappings.append(mapping)
 
             # 按 DB 唯一约束 (PAGEURL, SITE, SEARCH_SESSION_ID) 去重
             # MySQL 唯一键为 PAGEURL 前缀索引（191 字符），其余库使用完整列
-            dialect = inspect(db.bind).dialect.name
+            dialect = inspect(db.get_bind()).dialect.name
             pageurl_prefix = 191 if dialect == "mysql" else None
             deduped = {}
             for m in mappings:
@@ -137,43 +161,7 @@ class SearchRepository(BaseRepository):
             if not mappings:
                 return
 
-            if dialect == "mysql":
-                stmt = mysql_insert(SEARCHRESULTINFO).values(mappings)
-                stmt = stmt.on_duplicate_key_update(
-                    TORRENT_NAME=stmt.inserted.TORRENT_NAME,
-                    ENCLOSURE=stmt.inserted.ENCLOSURE,
-                    DESCRIPTION=stmt.inserted.DESCRIPTION,
-                    SIZE=stmt.inserted.SIZE,
-                    SEEDERS=stmt.inserted.SEEDERS,
-                    PEERS=stmt.inserted.PEERS,
-                )
-                db.execute(stmt)
-            elif dialect == "postgresql":
-                stmt = pg_insert(SEARCHRESULTINFO).values(mappings)
-                stmt = stmt.on_conflict_do_update(
-                    constraint="uq_search_pageurl_site_session",
-                    set_={
-                        "TORRENT_NAME": stmt.excluded.TORRENT_NAME,
-                        "ENCLOSURE": stmt.excluded.ENCLOSURE,
-                        "SIZE": stmt.excluded.SIZE,
-                        "SEEDERS": stmt.excluded.SEEDERS,
-                        "PEERS": stmt.excluded.PEERS,
-                    },
-                )
-                db.execute(stmt)
-            else:
-                stmt = sqlite_insert(SEARCHRESULTINFO).values(mappings)
-                stmt = stmt.on_conflict_do_update(
-                    index_elements=["PAGEURL", "SITE", "SEARCH_SESSION_ID"],
-                    set_={
-                        "TORRENT_NAME": stmt.excluded.TORRENT_NAME,
-                        "ENCLOSURE": stmt.excluded.ENCLOSURE,
-                        "SIZE": stmt.excluded.SIZE,
-                        "SEEDERS": stmt.excluded.SEEDERS,
-                        "PEERS": stmt.excluded.PEERS,
-                    },
-                )
-                db.execute(stmt)
+            db.execute(self._build_upsert_stmt(dialect, mappings))
             db.commit()
             # 概率性清理：删除 24 小时以上的旧记录
             if random.random() < 0.1:
@@ -185,6 +173,84 @@ class SearchRepository(BaseRepository):
                 )
                 if deleted:
                     db.commit()
+
+    @staticmethod
+    def _build_upsert_stmt(dialect: str, mappings: list[dict]):
+        """按方言构建 upsert 语句。
+
+        唯一键为 (PAGEURL, SITE, SEARCH_SESSION_ID)。该唯一性在模型与迁移中均以唯一索引
+        （uq_search_pageurl_site_session）提供，而非表约束；PostgreSQL 的
+        `ON CONFLICT ON CONSTRAINT` 只接受表约束，故统一用 `index_elements` 推断唯一索引。
+        """
+        conflict_cols = ["PAGEURL", "SITE", "SEARCH_SESSION_ID"]
+        if dialect == "mysql":
+            stmt = mysql_insert(SEARCHRESULTINFO).values(mappings)
+            return stmt.on_duplicate_key_update(
+                TORRENT_NAME=stmt.inserted.TORRENT_NAME,
+                ENCLOSURE=stmt.inserted.ENCLOSURE,
+                DESCRIPTION=stmt.inserted.DESCRIPTION,
+                SIZE=stmt.inserted.SIZE,
+                SEEDERS=stmt.inserted.SEEDERS,
+                PEERS=stmt.inserted.PEERS,
+                IDENTITY_ID=stmt.inserted.IDENTITY_ID,
+                ANCHOR_PROVIDER=stmt.inserted.ANCHOR_PROVIDER,
+                ANCHOR_EXTERNAL_ID=stmt.inserted.ANCHOR_EXTERNAL_ID,
+                CONTENT_PROFILE=stmt.inserted.CONTENT_PROFILE,
+                METADATA_POLICY=stmt.inserted.METADATA_POLICY,
+                NAMING_PROFILE=stmt.inserted.NAMING_PROFILE,
+                TYPE=stmt.inserted.TYPE,
+                TITLE=stmt.inserted.TITLE,
+                YEAR=stmt.inserted.YEAR,
+                SEASON=stmt.inserted.SEASON,
+                EPISODE=stmt.inserted.EPISODE,
+                ES_STRING=stmt.inserted.ES_STRING,
+                OTHERINFO=stmt.inserted.OTHERINFO,
+                RES_TYPE=stmt.inserted.RES_TYPE,
+                RES_ORDER=stmt.inserted.RES_ORDER,
+                IMAGE=stmt.inserted.IMAGE,
+                POSTER=stmt.inserted.POSTER,
+                TMDBID=stmt.inserted.TMDBID,
+                OVERVIEW=stmt.inserted.OVERVIEW,
+                SEASON_NUMBER=stmt.inserted.SEASON_NUMBER,
+                EPISODE_NUMBER=stmt.inserted.EPISODE_NUMBER,
+                EPISODE_END=stmt.inserted.EPISODE_END,
+            )
+        if dialect == "postgresql":
+            stmt = pg_insert(SEARCHRESULTINFO).values(mappings)
+        else:
+            stmt = sqlite_insert(SEARCHRESULTINFO).values(mappings)
+        return stmt.on_conflict_do_update(
+            index_elements=conflict_cols,
+            set_={
+                "TORRENT_NAME": stmt.excluded.TORRENT_NAME,
+                "ENCLOSURE": stmt.excluded.ENCLOSURE,
+                "SIZE": stmt.excluded.SIZE,
+                "SEEDERS": stmt.excluded.SEEDERS,
+                "PEERS": stmt.excluded.PEERS,
+                "IDENTITY_ID": stmt.excluded.IDENTITY_ID,
+                "ANCHOR_PROVIDER": stmt.excluded.ANCHOR_PROVIDER,
+                "ANCHOR_EXTERNAL_ID": stmt.excluded.ANCHOR_EXTERNAL_ID,
+                "CONTENT_PROFILE": stmt.excluded.CONTENT_PROFILE,
+                "METADATA_POLICY": stmt.excluded.METADATA_POLICY,
+                "NAMING_PROFILE": stmt.excluded.NAMING_PROFILE,
+                "TYPE": stmt.excluded.TYPE,
+                "TITLE": stmt.excluded.TITLE,
+                "YEAR": stmt.excluded.YEAR,
+                "SEASON": stmt.excluded.SEASON,
+                "EPISODE": stmt.excluded.EPISODE,
+                "ES_STRING": stmt.excluded.ES_STRING,
+                "OTHERINFO": stmt.excluded.OTHERINFO,
+                "RES_TYPE": stmt.excluded.RES_TYPE,
+                "RES_ORDER": stmt.excluded.RES_ORDER,
+                "IMAGE": stmt.excluded.IMAGE,
+                "POSTER": stmt.excluded.POSTER,
+                "TMDBID": stmt.excluded.TMDBID,
+                "OVERVIEW": stmt.excluded.OVERVIEW,
+                "SEASON_NUMBER": stmt.excluded.SEASON_NUMBER,
+                "EPISODE_NUMBER": stmt.excluded.EPISODE_NUMBER,
+                "EPISODE_END": stmt.excluded.EPISODE_END,
+            },
+        )
 
     def get_search_result_by_id(self, dl_id):
         """

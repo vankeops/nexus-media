@@ -2,7 +2,7 @@
 
 from unittest.mock import MagicMock, patch
 
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.services.subscribe.management.calendar_service import SubscribeCalendarService
 from app.services.subscribe.management.history_service import SubscribeHistoryService
 from app.services.subscribe.management.query_service import SubscribeQueryService
@@ -44,7 +44,9 @@ class TestSubscribeQueryService:
         sites.get_site_names.return_value = []
         indexer = MagicMock()
         indexer.get_user_indexer_names.return_value = []
-        svc = SubscribeQueryService(movie_repo, MagicMock(), MagicMock(), MagicMock(), sites, indexer)
+        svc = SubscribeQueryService(
+            movie_repo, MagicMock(), MagicMock(), MagicMock(), sites, indexer, metadata_gateway=MagicMock()
+        )
         result = svc.get_subscribe_movies()
         assert result == {}
 
@@ -55,58 +57,72 @@ class TestSubscribeQueryService:
         sites.get_site_names.return_value = []
         indexer = MagicMock()
         indexer.get_user_indexer_names.return_value = []
-        svc = SubscribeQueryService(MagicMock(), tv_repo, MagicMock(), MagicMock(), sites, indexer)
+        svc = SubscribeQueryService(
+            MagicMock(), tv_repo, MagicMock(), MagicMock(), sites, indexer, metadata_gateway=MagicMock()
+        )
         result = svc.get_subscribe_tvs()
         assert result == {}
 
     def test_get_subscribe_tv_episodes(self):
         episode_repo = MagicMock()
         episode_repo.get.return_value = [1, 2, 3]
-        svc = SubscribeQueryService(MagicMock(), MagicMock(), episode_repo, MagicMock(), MagicMock(), MagicMock())
+        svc = SubscribeQueryService(
+            MagicMock(), MagicMock(), episode_repo, MagicMock(), MagicMock(), MagicMock(), metadata_gateway=MagicMock()
+        )
         result = svc.get_subscribe_tv_episodes(1)
         assert result == [1, 2, 3]
 
     def test_check_history(self):
         history_repo = MagicMock()
         history_repo.check_exists.return_value = True
-        svc = SubscribeQueryService(MagicMock(), MagicMock(), MagicMock(), history_repo, MagicMock(), MagicMock())
+        svc = SubscribeQueryService(
+            MagicMock(), MagicMock(), MagicMock(), history_repo, MagicMock(), MagicMock(), metadata_gateway=MagicMock()
+        )
         assert svc.check_history("MOV", "Test", "2024", None) is True
         history_repo.check_exists.assert_called_once_with(type_str="MOV", name="Test", year="2024", season="")
 
     def test_delete_subscribe_movie(self):
         movie_repo = MagicMock()
         movie_repo.delete.return_value = True
-        svc = SubscribeQueryService(movie_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock())
-        from app.domain.mediatypes import MediaType
+        svc = SubscribeQueryService(
+            movie_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(), metadata_gateway=MagicMock()
+        )
+        from app.domain.media_types import ProviderMediaType
 
-        svc.delete_subscribe(MediaType.MOVIE, rssid=1)
-        movie_repo.delete.assert_called_once_with(title=None, year=None, rssid=1, tmdbid=None, user=None)
+        svc.delete_subscribe(ProviderMediaType.MOVIE, title="错误的标题", year="2026", rssid=1, tmdbid="999")
+        movie_repo.delete.assert_called_once_with(rssid=1, user=None)
 
     def test_delete_subscribe_tv(self):
         tv_repo = MagicMock()
         tv_repo.delete.return_value = True
-        svc = SubscribeQueryService(MagicMock(), tv_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock())
-        from app.domain.mediatypes import MediaType
+        svc = SubscribeQueryService(
+            MagicMock(), tv_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock(), metadata_gateway=MagicMock()
+        )
+        from app.domain.media_types import ProviderMediaType
 
-        svc.delete_subscribe(MediaType.TV, rssid=1)
-        tv_repo.delete.assert_called_once_with(title=None, season=None, rssid=1, tmdbid=None, user=None)
+        svc.delete_subscribe(ProviderMediaType.SERIES, title="错误的标题", season="S01", rssid=1, tmdbid="999")
+        tv_repo.delete.assert_called_once_with(rssid=1, user=None)
 
     def test_get_subscribe_id_movie(self):
         movie_repo = MagicMock()
         movie_repo.get_id.return_value = 42
-        svc = SubscribeQueryService(movie_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock())
-        from app.domain.mediatypes import MediaType
+        svc = SubscribeQueryService(
+            movie_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock(), MagicMock(), metadata_gateway=MagicMock()
+        )
+        from app.domain.media_types import ProviderMediaType
 
-        result = svc.get_subscribe_id(MediaType.MOVIE, "Test")
+        result = svc.get_subscribe_id(ProviderMediaType.MOVIE, "Test")
         assert result == 42
 
     def test_get_subscribe_id_tv(self):
         tv_repo = MagicMock()
         tv_repo.get_id.return_value = 42
-        svc = SubscribeQueryService(MagicMock(), tv_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock())
-        from app.domain.mediatypes import MediaType
+        svc = SubscribeQueryService(
+            MagicMock(), tv_repo, MagicMock(), MagicMock(), MagicMock(), MagicMock(), metadata_gateway=MagicMock()
+        )
+        from app.domain.media_types import ProviderMediaType
 
-        result = svc.get_subscribe_id(MediaType.TV, "Test")
+        result = svc.get_subscribe_id(ProviderMediaType.SERIES, "Test")
         assert result == 42
 
     def test_get_subscribe_movies_with_legacy_desc(self):
@@ -137,7 +153,9 @@ class TestSubscribeQueryService:
         sites.get_site_names.return_value = ["site1"]
         indexer = MagicMock()
         indexer.get_user_indexer_names.return_value = []
-        svc = SubscribeQueryService(movie_repo, MagicMock(), MagicMock(), MagicMock(), sites, indexer)
+        svc = SubscribeQueryService(
+            movie_repo, MagicMock(), MagicMock(), MagicMock(), sites, indexer, metadata_gateway=MagicMock()
+        )
         result = svc.get_subscribe_movies()
         assert "1" in result
         assert result["1"]["over_edition"] is True
@@ -146,7 +164,7 @@ class TestSubscribeQueryService:
 class TestSubscribeMatcher:
     """Test suite for SubscribeMatcher."""
 
-    def _make_media(self, mtype=MediaType.MOVIE, tmdb_id="123", title="Test", year="2024", site="site1"):
+    def _make_media(self, mtype=ProviderMediaType.MOVIE, tmdb_id="123", title="Test", year="2024", site="site1"):
         media = MagicMock()
         media.type = mtype
         media.tmdb_id = tmdb_id
@@ -217,7 +235,7 @@ class TestSubscribeMatcher:
 
     def test_tv_match_by_season(self):
         matcher = SubscribeMatcher()
-        media = self._make_media(mtype=MediaType.TV, tmdb_id="123", title="Test TV")
+        media = self._make_media(mtype=ProviderMediaType.SERIES, tmdb_id="123", title="Test TV")
         rss_tvs = {"1": {"name": "Test TV", "year": "2024", "season": "S01", "tmdbid": "123", "fuzzy_match": False}}
         filter_engine = MagicMock()
         filter_engine.check_torrent_filter.return_value = (True, 1, "ok")
@@ -227,7 +245,7 @@ class TestSubscribeMatcher:
 
     def test_tv_no_match_wrong_season(self):
         matcher = SubscribeMatcher()
-        media = self._make_media(mtype=MediaType.TV, tmdb_id="123", title="Test TV")
+        media = self._make_media(mtype=ProviderMediaType.SERIES, tmdb_id="123", title="Test TV")
         media.get_season_string.return_value = "S02"
         rss_tvs = {"1": {"name": "Test TV", "year": "2024", "season": "S01", "tmdbid": "123", "fuzzy_match": False}}
         flag, msgs, info = matcher.match(media, {}, rss_tvs, None, None, None, False, None, None, None)
@@ -283,8 +301,8 @@ class TestSubscribeHistoryService:
         repo.get_all.return_value = [MagicMock(to_dict=lambda: {"id": 1})]
         svc = SubscribeHistoryService(history_repo=repo, subscribe=MagicMock(), rss_helper=MagicMock())
         result = svc.get_history("MOV")
-        assert result == [{"id": 1}]
-        repo.get_all.assert_called_once_with(rtype="MOV", user=None)
+        assert result == [{"id": 1, "provider_label": ""}]
+        repo.get_all.assert_called_once_with(rtype="MOV", user=None, content_profile=None)
 
     def test_delete(self):
         repo = MagicMock()
@@ -321,10 +339,16 @@ class TestSubscribeHistoryService:
         repo = MagicMock()
         subscribe = MagicMock()
         rss_helper = MagicMock()
+        user = MagicMock(user_id=1)
+        owned = MagicMock(user_id=1, id=11)
+        foreign = MagicMock(user_id=2, id=22)
+        repo.get_all.return_value = [owned, foreign]
         svc = SubscribeHistoryService(history_repo=repo, subscribe=subscribe, rss_helper=rss_helper)
-        svc.truncate()
-        rss_helper.truncate_rss_history.assert_called_once()
-        subscribe.truncate_rss_episodes.assert_called_once()
+        svc.truncate(user)
+        repo.get_all.assert_called_once_with(user=user)
+        repo.delete.assert_called_once_with(11)
+        rss_helper.truncate_rss_history.assert_not_called()
+        subscribe.truncate_rss_episodes.assert_not_called()
 
 
 class TestSubscribeCalendarService:
@@ -337,7 +361,9 @@ class TestSubscribeCalendarService:
             subscribe=subscribe, media_info_service=MagicMock(), rss_task_service=MagicMock()
         )
         result = svc.get_movie_items()
-        assert result == [{"id": "123", "rssid": "1"}]
+        assert len(result) == 1
+        assert result[0]["id"] == "123"
+        assert result[0]["rssid"] == "1"
 
     def test_get_movie_items_skips_no_tmdbid(self):
         subscribe = MagicMock()
@@ -372,8 +398,8 @@ class TestSubscribeCalendarService:
 
     def test_get_events(self):
         media_service = MagicMock()
-        media_service.get_movie_calendar.return_value = {"id": 1}
-        media_service.get_tv_calendar.return_value = [{"id": 2}]
+        media_service.get_movie_calendar.return_value = {"id": 1, "start": "2026-01-01"}
+        media_service.get_tv_calendar.return_value = [{"id": 2, "start": "2026-01-02"}]
         subscribe = MagicMock()
         subscribe.get_subscribe_movies.return_value = {"1": {"tmdbid": "123", "id": "1"}}
         subscribe.get_subscribe_tvs.return_value = {"1": {"tmdbid": "456", "id": "2", "season": "S01"}}
@@ -382,8 +408,7 @@ class TestSubscribeCalendarService:
         svc = SubscribeCalendarService(media_info_service=media_service, subscribe=subscribe, rss_task_service=rss_task)
         result = svc.get_events()
         assert len(result) == 2
-        assert result[0] == {"id": 1}
-        assert result[1] == {"id": 2}
+        assert [item["id"] for item in result] == [1, 2]
 
     def test_get_events_skips_empty(self):
         media_service = MagicMock()

@@ -1,7 +1,9 @@
 """下载监控服务 — 高频轮询检测下载完成，触发事件驱动转移."""
 
+import os
 import time
 from concurrent.futures import as_completed
+from typing import Any
 
 import log
 from app.core.constants import PT_TAG
@@ -27,11 +29,15 @@ class DownloadMonitor:
         event_bus: EventBus,
         interval: int = 30,
         max_workers: int = 4,
+        history_repo: Any | None = None,
+        path_exists: Any | None = None,
     ):
         self._client_factory = client_factory
         self._interval = interval
         self._max_workers = max_workers
         self._event_bus = event_bus
+        self._history_repo = history_repo
+        self._path_exists = path_exists or os.path.exists
         self._processed_ids: set[str] = set()
         self._executor: ThreadExecutor | None = None
         self._running = False
@@ -85,8 +91,20 @@ class DownloadMonitor:
                 tag = PT_TAG if only_nexus_media else None
                 trans_tasks = client.get_transfer_task(tag=tag, match_path=match_path)
                 for task in trans_tasks:
-                    if task.get("id"):
-                        self._processed_ids.add(self._make_id(did, str(task.get("id"))))
+                    task_id = str(task.get("id") or "")
+                    if not task_id:
+                        continue
+                    uid = self._make_id(did, task_id)
+                    task_path = str(task.get("path") or "")
+                    # 有转移历史的才算已处理；重启时未转移的完成任务必须保留，
+                    # 让首次增量检查重新触发，否则会被 warmup 永久吞掉。
+                    if self._history_repo is None:
+                        self._processed_ids.add(uid)
+                        continue
+                    if self._has_transfer_history(task_path):
+                        self._processed_ids.add(uid)
+                        continue
+                    # 路径暂时不存在不写入已处理集合，等待挂载恢复后重新触发。
         except Exception as e:
             log.warn(f"[DownloadMonitor]预热失败: {e!s}")
 
@@ -126,14 +144,17 @@ class DownloadMonitor:
         if not previous_ids:
             # 首次全量拉取并建立快照
             trans_tasks = client.get_transfer_task(tag=tag, match_path=match_path)
-            self._last_snapshot[did] = {str(task.get("id")) for task in trans_tasks if task.get("id")}
+            self._last_snapshot[did] = self._snapshot_ids(trans_tasks)
             self._emit_new_tasks(did, trans_tasks)
             return
 
         # 后续只拉取增量任务：先获取全部候选 id 列表，再针对新增 id 调用详情接口
         all_tasks = client.get_transfer_task(tag=tag, match_path=match_path)
-        current_ids = {str(task.get("id")) for task in all_tasks if task.get("id")}
+        current_ids = self._snapshot_ids(all_tasks)
         new_ids = current_ids - previous_ids
+        # 已从下载器消失的任务，回收其 processed 标记，允许该 id 重新下载时再次触发
+        for removed_id in previous_ids - current_ids:
+            self._processed_ids.discard(self._make_id(did, removed_id))
         self._last_snapshot[did] = current_ids
 
         if not new_ids:
@@ -142,12 +163,26 @@ class DownloadMonitor:
         new_tasks = client.get_transfer_task(tag=tag, match_path=match_path, ids=list(new_ids))
         self._emit_new_tasks(did, new_tasks)
 
+    def _snapshot_ids(self, trans_tasks: list[dict]) -> set[str]:
+        """只把路径可用的任务纳入完成快照，路径恢复后仍能重新触发。"""
+        result: set[str] = set()
+        for task in trans_tasks:
+            task_id = str(task.get("id") or "")
+            task_path = str(task.get("path") or "")
+            if task_id and (not task_path or self._path_exists(task_path)):
+                result.add(task_id)
+        return result
+
     def _emit_new_tasks(self, did: str, trans_tasks: list[dict]) -> None:
         """发布新增下载完成任务事件."""
         for task in trans_tasks:
             task_id = str(task.get("id")) if task.get("id") else ""
             task_path = task.get("path") or ""
             if not task_id or not task_path:
+                continue
+            if not self._path_exists(task_path):
+                # 下载器残留任务/路径映射失效，不再触发转移和失败通知。
+                log.debug(f"[DownloadMonitor]跳过不存在的下载路径: {task_path}")
                 continue
 
             uid = self._make_id(did, task_id)
@@ -156,6 +191,38 @@ class DownloadMonitor:
 
             self._processed_ids.add(uid)
             self._publish_completed(did, task_id, task_path, task)
+
+    def _has_transfer_history(self, task_path: str) -> bool:
+        """源文件是否已有转移历史；源文件比历史更新时视为重新下载，仍需转移."""
+        if self._history_repo is None or not task_path:
+            return False
+        try:
+            history = self._history_repo.get_by_source(task_path)
+            if history is None:
+                dir_lookup = getattr(self._history_repo, "get_by_source_dir", None)
+                if dir_lookup is not None:
+                    history = dir_lookup(task_path)
+            if history is None or history == []:
+                return False
+            if self._source_newer_than_history(task_path, history):
+                return False
+            return True
+        except Exception as e:  # noqa: BLE001 - 历史查询失败不应阻断监控
+            log.debug(f"[DownloadMonitor]查询转移历史失败 {task_path}: {e}")
+            return False
+
+    @staticmethod
+    def _source_newer_than_history(task_path: str, history: Any) -> bool:
+        entries = history if isinstance(history, (list, tuple)) else [history]
+        dates = [str(getattr(item, "date", "") or "") for item in entries]
+        dates = [value for value in dates if value]
+        if not dates:
+            return False
+        try:
+            latest = max(time.mktime(time.strptime(value, "%Y-%m-%d %H:%M:%S")) for value in dates)
+            return os.path.getmtime(task_path) > latest + 5
+        except (OSError, ValueError):
+            return False
 
     def _make_id(self, downloader_id: str, task_id: str) -> str:
         """生成唯一任务标识."""

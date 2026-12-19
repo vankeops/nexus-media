@@ -3,7 +3,8 @@
 包含: 过滤器分组、过滤规则、RSS解析器、站点配置、同步路径、用户配置、用户RSS配置
 """
 
-from sqlalchemy import BigInteger, ForeignKey, Integer, Sequence, String, Text
+from sqlalchemy import BigInteger, ForeignKey, Integer, Sequence, String, Text, UniqueConstraint
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.models.base import Base
@@ -59,6 +60,19 @@ class CONFIGSITE(Base):
     EXCLUDE: Mapped[str] = mapped_column(Text, default="")
     SIZE: Mapped[int] = mapped_column(BigInteger, default=0)
     NOTE: Mapped[str] = mapped_column(Text, default="")
+
+
+class CONFIGSITEAPICREDENTIAL(Base):
+    """站点 API profile 凭据（DATA 为加密后的 JSON）."""
+
+    __tablename__ = "CONFIG_SITE_API_CREDENTIAL"
+    __table_args__ = (UniqueConstraint("SITE_ID", "PROFILE", name="UN_CONFIG_SITE_API_CREDENTIAL"),)
+
+    ID: Mapped[int] = mapped_column(Integer, Sequence("ID"), primary_key=True)
+    SITE_ID: Mapped[int] = mapped_column(Integer, ForeignKey("CONFIG_SITE.ID", ondelete="CASCADE"), index=True)
+    PROFILE: Mapped[str] = mapped_column(String(64))
+    DATA: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"))
+    UPDATED_AT: Mapped[str] = mapped_column(String(32), default="")
 
 
 class CONFIGSYNCPATHS(Base):
@@ -120,6 +134,7 @@ class MEDIASERVER(Base):
 
     ID: Mapped[int] = mapped_column(Integer, Sequence("ID"), primary_key=True)
     NAME: Mapped[str] = mapped_column(String(255), index=True)
+    TYPE: Mapped[str] = mapped_column(String(32), default="", server_default="")
     ENABLED: Mapped[int] = mapped_column(Integer)
     CONFIG: Mapped[str] = mapped_column(Text)
     IS_DEFAULT: Mapped[int] = mapped_column(Integer)
@@ -140,6 +155,9 @@ class CONFIGMEDIA(Base):
     TV_BACKEND: Mapped[str | None] = mapped_column(Text, nullable=True)
     ANIME_BACKEND: Mapped[str | None] = mapped_column(Text, nullable=True)
     UNKNOWN_BACKEND: Mapped[str | None] = mapped_column(Text, nullable=True)
+    MOVIE_LAYOUT: Mapped[str] = mapped_column(String(20), default="category")
+    TV_LAYOUT: Mapped[str] = mapped_column(String(20), default="category")
+    ANIME_LAYOUT: Mapped[str] = mapped_column(String(20), default="flat")
     NOTE: Mapped[str] = mapped_column(Text, default="")
 
 
@@ -153,6 +171,7 @@ class CONFIGCATEGORY(Base):
     NAME: Mapped[str] = mapped_column(String(255))
     SORT_ORDER: Mapped[int] = mapped_column(Integer, default=0)
     IS_DEFAULT: Mapped[int] = mapped_column(Integer, default=0)
+    ENABLED: Mapped[int] = mapped_column(Integer, default=1)
 
 
 class CONFIGCATEGORYRULE(Base):
@@ -164,3 +183,4 @@ class CONFIGCATEGORYRULE(Base):
     CATEGORY_ID: Mapped[int] = mapped_column(Integer, ForeignKey("CONFIG_CATEGORY.ID"), index=True)
     FIELD: Mapped[str] = mapped_column(String(100))
     VALUE: Mapped[str] = mapped_column(Text)
+    RULE_JSON: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -7,13 +7,8 @@ import pytest
 from lxml import etree
 
 import app.sites.engine as engine_mod
-from app.sites.engine import (
-    SiteApiConfig,
-    SiteDefinition,
-    SiteEngine,
-    TorrentAttrFetchError,
-    _extract_detail_labels,
-)
+from app.sites.config.site_definition import SiteApiConfig, SiteDefinition
+from app.sites.engine import SiteEngine, TorrentAttrFetchError, _extract_detail_labels
 
 
 class TestSiteEngine:
@@ -433,6 +428,14 @@ class TestSiteRuleTimeParse:
 
         dt = SiteEngine._parse_rule_time("1780272000")
         assert int(dt.timestamp()) == 1780272000
+
+
+class TestTtgDetailUrl:
+    def test_legacy_details_php_uses_canonical_t_path(self):
+        engine = SiteEngine(definitions_dir="config/sites")
+        site = engine.get_by_name("ttg")
+        assert site is not None
+        assert engine.resolve_detail_url("https://totheglory.im/details.php?id=839506", "839506") == "/t/839506/"
 
 
 class TestHtmlTorrentAttrAuthDetection:

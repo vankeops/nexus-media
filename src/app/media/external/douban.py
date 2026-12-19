@@ -5,7 +5,7 @@ from time import sleep
 
 import log
 from app.core.settings import settings
-from app.domain.mediatypes import MediaType
+from app.domain.media_types import ProviderMediaType
 from app.infrastructure.external.doubanapi import DoubanApi, DoubanWeb
 from app.infrastructure.http.client import HttpClient
 from app.infrastructure.http.config import HttpClientConfig
@@ -17,25 +17,32 @@ lock = Lock()
 
 
 class DouBan:
-    def __init__(self, doubanapi=None, doubanweb=None):
+    def __init__(self, doubanapi=None, doubanweb=None, cookie: str | None = None):
         self._movie_num = 20
         self._tv_num = 20
         self.doubanapi = doubanapi or DoubanApi()
         self.doubanweb = doubanweb or DoubanWeb()
-        self.cookie = None
+        self.cookie = cookie or None
         self.message = None
+        if not self.cookie:
+            self._refresh_anonymous_cookie()
+
+    def _refresh_anonymous_cookie(self):
         try:
-            res = HttpClient(config=HttpClientConfig(timeout=5)).get("https://www.douban.com/", raise_for_status=False)
+            res = HttpClient(
+                config=HttpClientConfig(
+                    timeout=5,
+                    default_headers={"User-Agent": DoubanWeb._user_agent},
+                )
+            ).get("https://www.douban.com/", raise_for_status=False)
             self.cookie = StringUtils.str_from_cookiejar(res.cookies)
         except Exception as err:
             ExceptionUtils.exception_traceback(err)
             log.warn(f"[Douban]获取cookie失败：{format(err)}")
-        try:
-            res = HttpClient(config=HttpClientConfig(timeout=5)).get("https://www.douban.com/", raise_for_status=False)
-            self.cookie = StringUtils.str_from_cookiejar(res.cookies)
-        except Exception as err:
-            ExceptionUtils.exception_traceback(err)
-            log.warn(f"[Douban]获取cookie失败：{format(err)}")
+
+    def set_cookie(self, cookie: str | None):
+        if cookie:
+            self.cookie = cookie
 
     def get_douban_detail(self, doubanid, mtype=None, wait=False):
         """
@@ -50,13 +57,15 @@ class DouBan:
             log.info(f"[Douban]随机休眠：{time} 秒")
             sleep(time)
         if mtype is not None:
-            mtype_normalized = MediaType.from_string(str(mtype)) if not isinstance(mtype, MediaType) else mtype
+            mtype_normalized = (
+                ProviderMediaType.from_value(str(mtype)) if not isinstance(mtype, ProviderMediaType) else mtype
+            )
         else:
             mtype_normalized = None
 
-        if mtype_normalized == MediaType.MOVIE:
+        if mtype_normalized == ProviderMediaType.MOVIE:
             douban_info = self.doubanapi.movie_detail(doubanid)
-        elif mtype_normalized == MediaType.TV:
+        elif mtype_normalized == ProviderMediaType.SERIES:
             douban_info = self.doubanapi.tv_detail(doubanid)
         else:
             douban_info = self.doubanapi.movie_detail(doubanid)
@@ -86,7 +95,7 @@ class DouBan:
             year_range = [int(metainfo.year), int(metainfo.year) + 1, int(metainfo.year) - 1]
         else:
             year_range = []
-        if metainfo.type == MediaType.MOVIE:
+        if metainfo.type == ProviderMediaType.MOVIE:
             search_res = self.doubanapi.movie_search(metainfo.title).get("items") or []
             if not search_res:
                 return None
@@ -97,7 +106,7 @@ class DouBan:
                 ):
                     return res.get("target_id")
             return None
-        elif metainfo.type == MediaType.TV:
+        elif metainfo.type == ProviderMediaType.SERIES:
             search_res = self.doubanapi.tv_search(metainfo.title).get("items") or []
             if not search_res:
                 return None
@@ -124,14 +133,14 @@ class DouBan:
         doubanid = self.__search_douban_id(metainfo)
         if not doubanid:
             return None
-        if metainfo.type == MediaType.MOVIE:
+        if metainfo.type == ProviderMediaType.MOVIE:
             douban_info = self.doubanapi.movie_detail(doubanid)
             celebrities = self.doubanapi.movie_celebrities(doubanid)
             if douban_info and celebrities:
                 douban_info["directors"] = celebrities.get("directors")
                 douban_info["actors"] = celebrities.get("actors")
             return douban_info
-        elif metainfo.type == MediaType.TV:
+        elif metainfo.type == ProviderMediaType.SERIES:
             douban_info = self.doubanapi.tv_detail(doubanid)
             celebrities = self.doubanapi.tv_celebrities(doubanid)
             if douban_info and celebrities:
@@ -186,6 +195,11 @@ class DouBan:
             web_info["id"] = web_info.get("url").split("/")[-2]
         return web_infos
 
+    def set_interest(self, doubanid: str, interest: str) -> tuple[bool, str]:
+        if not self.doubanweb:
+            return False, "豆瓣客户端未初始化"
+        return self.doubanweb.set_interest(self.cookie or "", doubanid, interest)
+
     def get_user_info(self, userid, wait=False):
         if not self.doubanweb:
             return None
@@ -195,7 +209,7 @@ class DouBan:
             sleep(time)
         return self.doubanweb.user(cookie=self.cookie, userid=userid)
 
-    def search_douban_medias(self, keyword, mtype: MediaType | None = None, season=None, episode=None, page=1):
+    def search_douban_medias(self, keyword, mtype: ProviderMediaType | None = None, season=None, episode=None, page=1):
         """
         根据关键字搜索豆瓣，返回可能的标题和年份信息
         """
@@ -208,25 +222,25 @@ class DouBan:
             return []
         ret_medias = []
         for item_obj in result.get("items"):
-            parsed_type = MediaType.from_string(item_obj.get("type_name") or "")
+            parsed_type = ProviderMediaType.from_value(item_obj.get("type_name") or "")
             if mtype and parsed_type != mtype:
                 continue
-            if parsed_type not in (MediaType.TV, MediaType.MOVIE):
+            if parsed_type not in (ProviderMediaType.SERIES, ProviderMediaType.MOVIE):
                 continue
             item = item_obj.get("target")
             mi = meta_info(title=item.get("title"))
             mi.title = item.get("title")
-            if parsed_type == MediaType.MOVIE:
-                mi.type = MediaType.MOVIE
+            if parsed_type == ProviderMediaType.MOVIE:
+                mi.type = ProviderMediaType.MOVIE
             else:
-                mi.type = MediaType.TV
+                mi.type = ProviderMediaType.SERIES
             if season:
-                if mi.type != MediaType.TV:
+                if mi.type != ProviderMediaType.SERIES:
                     continue
                 if season != 1 and mi.begin_season != season:
                     continue
             if episode and str(episode).isdigit():
-                if mi.type != MediaType.TV:
+                if mi.type != ProviderMediaType.SERIES:
                     continue
                 mi.begin_episode = int(episode)
                 mi.title = f"{mi.title} 第{episode}集"
@@ -400,7 +414,7 @@ class DouBan:
     def get_douban_disover(self, mtype, sort, tags, page=1):
         if not self.doubanapi:
             return []
-        if mtype == MediaType.MOVIE:
+        if mtype == ProviderMediaType.MOVIE:
             infos = self.doubanapi.movie_recommend(
                 start=(page - 1) * self._movie_num, count=self._movie_num, sort=sort, tags=tags
             )
@@ -435,11 +449,11 @@ class DouBan:
             if not media_type:
                 if info.get("type") not in ("movie", "tv"):
                     continue
-                mtype = MediaType.MOVIE if info.get("type") == "movie" else MediaType.TV
+                mtype = ProviderMediaType.MOVIE if info.get("type") == "movie" else ProviderMediaType.SERIES
             else:
                 mtype = media_type
 
-            if mtype == MediaType.MOVIE:
+            if mtype == ProviderMediaType.MOVIE:
                 type_str = "movie"
                 # 海报
                 poster_path = info.get("cover", {}).get("url")

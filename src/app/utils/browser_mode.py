@@ -6,20 +6,50 @@
 from __future__ import annotations
 
 import hashlib
+from urllib.parse import urlsplit
 
 from app.core.settings import settings
-from app.infrastructure.http.config import BrowserModeConfig
+from app.domain.browser_mode import BrowserModeConfig
+
+
+def canonical_site_key(value: str | None) -> str:
+    """把站点 URL/域名/ID 统一成浏览器会话键的主域名."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        parsed = urlsplit(text)
+        return f"{parsed.scheme}://{parsed.netloc}".lower()
+    return text.lower()
+
+
+def browser_site_key(site_info: dict | None, fallback: str | None = None) -> str:
+    """按站点配置的域名/签到地址生成稳定 session key，避免 name/id/url 分裂会话."""
+    info = site_info or {}
+    for key in ("domain", "signurl", "rssurl", "strict_url"):
+        value = canonical_site_key(info.get(key))
+        if value:
+            return value
+    return canonical_site_key(fallback)
 
 
 def make_session_key(site_key: str, browser: BrowserModeConfig) -> str:
     """会话隔离键包含站点标识与浏览器配置指纹.
 
-    配置变化(UA/代理/指纹画像/渲染模式)会自动换新 session.
+    站点配置由所有用户共享，因此不再加入用户维度；渲染模式只影响请求结果，
+    不影响浏览器 Cookie/clearance，不参与 session key。
     """
-    config_hash = hashlib.md5(  # noqa: S303
-        f"{browser.fingerprint_profile}:{browser.fp_profile_id}:{browser.user_agent}:{browser.proxy_url}:{browser.render_html}".encode()
-    ).hexdigest()[:8]
-    return f"{site_key}:{config_hash}"
+    identity = "\x1f".join(
+        (
+            str(site_key or ""),
+            str(browser.fingerprint_profile or ""),
+            str(browser.fp_profile_id or ""),
+            str(browser.user_agent or ""),
+            str(browser.proxy_url or ""),
+        )
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    return f"{site_key}:{digest}"
 
 
 def get_chrome_server_url() -> str | None:
@@ -60,6 +90,8 @@ def build_browser_mode(
     render_html: bool | None = None,
     server_url: str | None = None,
     fp_profile_id: str | None = None,
+    user_id: int | None = None,
+    identity: object | None = None,
 ) -> BrowserModeConfig | None:
     """从站点运行时配置构造浏览器模式配置.
 
@@ -68,6 +100,14 @@ def build_browser_mode(
     未显式传入时回退到系统配置的默认指纹（实验室 chrome_fp_profile_id），
     供全局后台流程（站点定时刷新 / RSS 自动化等无用户上下文场景）使用.
     """
+    del user_id
+    if identity is not None:
+        fp_profile_id = (
+            str(
+                getattr(identity, "fp_profile_id", None) or getattr(identity, "profile_id", None) or fp_profile_id or ""
+            )
+            or None
+        )
     host = server_url
     if not host:
         host = get_chrome_server_url()

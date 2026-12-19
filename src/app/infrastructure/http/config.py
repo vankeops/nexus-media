@@ -1,32 +1,11 @@
 """HTTP 客户端配置."""
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 import httpx2
 
-
-@dataclass
-class BrowserModeConfig:
-    """浏览器自动化模式配置."""
-
-    enabled: bool = False
-    server_url: str = ""
-    session_key: str = "default"
-    site_key: str = "default"
-    fingerprint_profile: str = "stealth"
-    fp_profile_id: str | None = None
-    user_agent: str | None = None
-    proxy_url: str | None = None
-    navigate_timeout: int = 90
-    auto_navigate_on_challenge: bool = True
-    browser_fetch_on_challenge: bool = True
-    render_html: bool = False
-    # 持久会话：请求结束后保留浏览器会话（含挑战/2FA 通过后的认证态），供后续复用。
-    # 默认 False（用完即删会话，实例由 nexus-chrome 空闲 TTL 保留复用）；
-    # 需要长期保持认证态的站点（如 2FA 站点）显式开启。
-    persistent_session: bool = False
-    # nexus-chrome 认证凭证（API Key / 管理 token），AUTH_PASSWORD 启用时必配
-    api_key: str | None = None
+from app.domain.browser_mode import BrowserModeConfig
 
 
 @dataclass
@@ -48,6 +27,13 @@ class HttpClientConfig:
 
     # 代理
     proxy_url: str | None = None
+
+    # 传输后端：auto 先 httpx，TLS 指纹失败后切 curl_cffi；curl_cffi 直接使用浏览器指纹
+    backend: Literal["auto", "httpx", "curl_cffi"] = "auto"
+    impersonate: str | None = None
+    backend_retry_on_tls: bool = True
+    # curl_cffi 缓冲上限；下载/流式接口应保持 httpx
+    max_buffered_size: int = 10 * 1024 * 1024
 
     # 默认请求头
     default_headers: dict[str, str] | None = None

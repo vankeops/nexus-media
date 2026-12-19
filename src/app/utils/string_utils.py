@@ -1,5 +1,6 @@
 import bisect
 import datetime
+import difflib
 import hashlib
 import random
 import re
@@ -7,19 +8,48 @@ from typing import overload
 from urllib import parse
 
 import cn2an
+
+# Python 3.15+ 延迟加载可选日期解析器；旧版本忽略。
+__lazy_modules__ = {"dateparser"}
+
 import dateparser
 import dateutil.parser
 
-from app.domain.mediatypes import MediaType
+from app.domain.enums import SubscribeType
+from app.domain.media_types import ProviderMediaType
 from app.utils.exception_utils import ExceptionUtils
+
+_MAGNET_RE = re.compile(r"magnet:\?[^\s\"'<>]+", re.IGNORECASE)
+_SECRET_QUERY_RE = re.compile(
+    r"((?:passkey|token|api_key|apikey|auth|secret|pan_auth|password|sign)=)[^&\s\"'<>]+",
+    re.IGNORECASE,
+)
+_AUTH_HEADER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_SECRET_HEADER_RE = re.compile(
+    r"\b(authorization|proxy-authorization|cookie|set-cookie|x-auth-token|pan-auth|pan_auth)\s*:\s*[^\r\n]+",
+    re.IGNORECASE,
+)
 
 
 class StringUtils:
+    @staticmethod
+    def mask_sensitive(text, limit: int | None = None) -> str:
+        """脱敏日志/通知文本中的磁力链接、Token、Cookie 与查询密钥."""
+        value = str(text or "")
+        value = _MAGNET_RE.sub("<magnet>", value)
+        value = _SECRET_QUERY_RE.sub(r"\1***", value)
+        value = _SECRET_HEADER_RE.sub(r"\1: ***", value)
+        value = _AUTH_HEADER_RE.sub(r"\1 ***", value)
+        value = re.sub(r"\s+", " ", value).strip()
+        return value[:limit] if limit else value
+
     @staticmethod
     def resolve_in_from_display(in_from) -> str:
         """
         渲染消息来源文本：枚举取 .value，字符串（如下载器名称）原样返回
         """
+        if isinstance(in_from, SubscribeType):
+            return "手动" if in_from == SubscribeType.Manual else "自动"
         return in_from.value if hasattr(in_from, "value") else str(in_from)
 
     @staticmethod
@@ -294,6 +324,34 @@ class StringUtils:
             return None
         return re.sub(r"[*?\\/\"<>~|]", "", name, flags=re.IGNORECASE).replace(":", "：")
 
+    # 发布名噪声（识别标题时应剔除）：月份、无修/未删减、新番、合集、简繁等
+    _RELEASE_NOISE_BRACKET = re.compile(
+        r"[【\[（(]\s*(?:\d{1,2}\s*月|(?:完全)?无修(?:正)?版?|未删减|新番|合集|全集|简繁|繁简|简[／/]繁|繁[／/]简)"
+        r"\s*[】\]）)]",
+        re.IGNORECASE,
+    )
+    _RELEASE_NOISE_UNCENSORED = re.compile(r"[（(]\s*UNCENSORED\s*[）)]", re.IGNORECASE)
+
+    @staticmethod
+    def strip_release_noise(name):
+        """剔除发布名中的噪声标记（如【10月】/【完全无修版】/(UNCENSORED)），供媒体识别使用。"""
+        if not name:
+            return name
+        text = StringUtils._RELEASE_NOISE_BRACKET.sub(" ", name)
+        text = StringUtils._RELEASE_NOISE_UNCENSORED.sub(" ", text)
+        return re.sub(r"\s{2,}", " ", text).strip()
+
+    @staticmethod
+    def similarity(a, b) -> float:
+        """名称相似度（忽略标点、【】等特殊字符后，difflib 比值 0~1）。"""
+        if not a or not b:
+            return 0.0
+        an = StringUtils.handler_special_chars(str(a))
+        bn = StringUtils.handler_special_chars(str(b))
+        if not an or not bn:
+            return 0.0
+        return difflib.SequenceMatcher(None, str(an).lower(), str(bn).lower()).ratio()
+
     @staticmethod
     def get_keyword_from_string(content):
         """
@@ -303,9 +361,9 @@ class StringUtils:
             return None, None, None, None, None, None
         # 去掉查询中的电影或电视剧关键字
         if re.search(r"^动漫|\s+动漫", content):
-            mtype = MediaType.ANIME
+            mtype = ProviderMediaType.ANIME
         elif re.search(r"^电视剧|\s+电视剧", content):
-            mtype = MediaType.TV
+            mtype = ProviderMediaType.SERIES
         else:
             mtype = None
         content = re.sub(r"^电影|^电视剧|^动漫|\s+电影|\s+电视剧|\s+动漫", "", content).strip()
@@ -316,11 +374,11 @@ class StringUtils:
         # 中文季/集（第X季 / 第X集）
         season_re = re.search(r"第\s*([0-9一二三四五六七八九十]+)\s*季", content, re.IGNORECASE)
         if season_re:
-            mtype = MediaType.TV
+            mtype = ProviderMediaType.SERIES
             season_num = int(cn2an.cn2an(season_re.group(1), mode="smart"))
         episode_re = re.search(r"第\s*([0-9一二三四五六七八九十百零]+)\s*集", content, re.IGNORECASE)
         if episode_re:
-            mtype = MediaType.TV
+            mtype = ProviderMediaType.SERIES
             episode_num = int(cn2an.cn2an(episode_re.group(1), mode="smart"))
         # 英文季/集：S02E06 / S02 / Season 2 / E06 / Episode 6
         season_ep_en = re.search(
@@ -330,7 +388,7 @@ class StringUtils:
             re.IGNORECASE,
         )
         if season_ep_en:
-            mtype = MediaType.TV
+            mtype = ProviderMediaType.SERIES
             nums = re.findall(r"\d+", season_ep_en.group(0))
             if len(nums) >= 2:
                 season_num = int(nums[0])
@@ -338,11 +396,11 @@ class StringUtils:
         else:
             season_en = re.search(r"(?:[Ss]|Season\s*)\s*(\d{1,2})\b", content, re.IGNORECASE)
             if season_en:
-                mtype = MediaType.TV
+                mtype = ProviderMediaType.SERIES
                 season_num = int(season_en.group(1))
             episode_en = re.search(r"(?:[Ee]|Episode\s*)\s*(\d{1,3})\b", content, re.IGNORECASE)
             if episode_en:
-                mtype = MediaType.TV
+                mtype = ProviderMediaType.SERIES
                 episode_num = int(episode_en.group(1))
         if episode_num and not season_num:
             season_num = 1

@@ -64,8 +64,9 @@ class SiteConf:
         chrome=False,
         browser_persistent=False,
         detail=None,
+        note=None,
     ):
-        return self._get_site_engine().resolve_torrent_attr(
+        return self._get_site_engine().resolve_torrent_attr_with_fallback(
             torrent_url=torrent_url,
             cookie=cookie,
             api_key=api_key,
@@ -76,4 +77,5 @@ class SiteConf:
             chrome=chrome,
             browser_persistent=browser_persistent,
             detail=detail,
+            note=note,
         )
